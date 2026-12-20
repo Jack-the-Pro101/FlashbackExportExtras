@@ -344,17 +344,50 @@ public class MixinExportJob {
 
     // === Export session finalization ===
 
+    //? if >=26.1 {
+    /*@WrapOperation(method = "run", at = @At(value = "INVOKE",
+            target = "Lcom/moulberry/flashback/exporting/SaveableFramebufferQueue;close()V"), remap = false)
+    private void flashbackexportextras$closeDownloads(SaveableFramebufferQueue queue, Operation<Void> original) {
+        if (isExrMode && !queue.isEmpty()) FlashbackExportBridge.deferDownloads(queue);
+        else original.call(queue);
+    }
+
+    @WrapOperation(method = "doExport", at = @At(value = "INVOKE",
+            target = "Lcom/moulberry/flashback/exporting/ExportJob;submitDownloadedFrames(Lcom/moulberry/flashback/exporting/VideoWriter;Lcom/moulberry/flashback/exporting/SaveableFramebufferQueue;Z)V"), remap = false)
+    private void flashbackexportextras$drainDownloads(ExportJob job, VideoWriter writer,
+            SaveableFramebufferQueue queue, boolean finalDrain, Operation<Void> original) {
+        if (!isExrMode || !finalDrain) {
+            original.call(job, writer, queue, finalDrain);
+            return;
+        }
+        com.rethinkqaq.flashbackexportextras.integration.ReadbackDrain.run(queue::isEmpty, queue::pendingCount,
+                feeSession::cancelled, () -> original.call(job, writer, queue, false),
+                FlashbackExportBridge.waitPump(feeSession),
+                () -> java.util.concurrent.locks.LockSupport.parkNanos(5_000_000L),
+                System::nanoTime, java.util.concurrent.TimeUnit.SECONDS.toNanos(120));
+    }
+    *///?}
+
     @WrapMethod(method = "run", remap = false)
     private void flashbackexportextras$runExportSession(Operation<Void> original) {
         boolean completed = false;
         try {
             original.call();
             completed = feeSession != null && feeSession.state() == ExportSession.State.DRAINING;
+            if (completed && isExrMode && (!feeExr.finished() || feeExr.published() != writtenFrames)) {
+                completed = false;
+                throw new IllegalStateException("Incomplete EXR export: published=" + feeExr.published()
+                        + ", expected=" + writtenFrames);
+            }
         } catch (java.util.concurrent.CancellationException cancelled) {
             if (feeSession == null || !feeSession.cancelled()) throw cancelled;
             ExportJobQueue.drainingQueue = false;
         } finally {
-            flashbackexportextras$finishExportSession(completed);
+            try {
+                if (feeExr != null) feeExr.close();
+            } finally {
+                flashbackexportextras$finishExportSession(completed);
+            }
         }
     }
 
@@ -380,7 +413,7 @@ public class MixinExportJob {
         if (!flashbackexportextras_sessionActive) return;
         FlashbackExportExtras.LOGGER.info("Export session cleanup started: completed={}", completed);
         if (!completed) feeSession.fail();
-        if (feeSession.cancelled()) ExportJobQueue.drainingQueue = false;
+        if (feeSession.cancelled() || (isExrMode && !completed)) ExportJobQueue.drainingQueue = false;
         RuntimeException cameraExportFailure = null;
         if (completed && cameraExporter != null && writtenFrames > 0) {
             try {

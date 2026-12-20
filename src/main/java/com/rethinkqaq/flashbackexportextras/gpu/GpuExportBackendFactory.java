@@ -48,10 +48,17 @@ public final class GpuExportBackendFactory {
 
     /** Called only from a render-thread safe point. */
     public static synchronized void releasePendingOnRenderThread() {
-        while (!pendingRelease.isEmpty()) {
-            GpuExportBackend candidate = pendingRelease.peekFirst();
-            if (!candidate.releaseOnRenderThread()) return;
-            pendingRelease.removeFirst();
+        // Visit each backend once so one unfinished GPU fence cannot hold up
+        // resources belonging to later exports.
+        int count = pendingRelease.size();
+        for (int i = 0; i < count; i++) {
+            GpuExportBackend candidate = pendingRelease.removeFirst();
+            try {
+                if (!candidate.releaseOnRenderThread()) pendingRelease.addLast(candidate);
+            } catch (RuntimeException | Error failure) {
+                pendingRelease.addLast(candidate);
+                throw failure;
+            }
         }
     }
 

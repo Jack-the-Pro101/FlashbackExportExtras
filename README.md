@@ -24,8 +24,10 @@ Choose **Multilayer OpenEXR** and a parent folder. A sequence named `home` write
 
 - **Transparent background** defaults to off (alpha 1). Hide the replay sky to enable it. The exporter treats framebuffer RGB as associated with alpha. It converts SDR from sRGB to linear light, leaving coverage linear. Scene-linear HDR bypasses the SDR conversion. Shader packs can overwrite alpha. A single Z value cannot describe every surface behind glass.
 - **Linear depth** gives axial camera depth in blocks. Disable it for normalized depth (near 0, far 1). In Blender use the multilayer image outputs for Combined, Alpha and Depth.
-- One background thread writes EXR files in order. The CPU frame window holds up to four frames within 256 MiB, with a minimum of one. GPU textures and codec scratch space are additional.
-- Camera files use the output name. For `home.mp4` or the `home/` sequence directory, the camera is a sibling named `home.glb` (or `.usda`, `.json`, `.jsx`, `.lua`). Existing camera files are preserved by adding `_2`, `_3`, etc. Use a new sequence name to avoid replacing existing EXR frames.
+- EXR frames are encoded in parallel and published in order. Each job selects up to eight workers based on resolution, available processors and free physical memory. Uncompressed output uses at most two workers.
+- The CPU frame budget is 256 MiB for up to ten frames. Encoder workspaces have a separate estimated budget of 25% of free physical memory after the frame allowance, capped at 1 GiB (512 MiB if unavailable). A single frame and worker may exceed these budgets at high resolutions. GPU resources are separate.
+- In `config/flashbackexportextras.json`, `"exrMaxThreads": 0` enables automatic selection. Set it to `1` for single-threaded encoding or `2`–`8` to cap parallelism. Resource limits still apply.
+- EXR sequence directories are reserved when each job starts. If `home/` already exists, the next job uses `home_2/`, `home_3/`, and so on. Camera files use the final output name as a sibling, for example `home_2.glb` (or `.usda`, `.json`, `.jsx`, `.lua`). Existing camera files also receive a numeric suffix.
 - HDR10 uses an external FFmpeg with libx265. Choose a single-view video, disable native depth and SSAA. The HDR10 pipe exports video only.
 
 ## Flashback dependency

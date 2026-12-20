@@ -37,14 +37,15 @@ public final class ExrVideoWriter implements VideoWriter {
     private final boolean linear;
     private final FrameBufferPool pool;
     private final FrameCoordinator<ExportFrame.Color> frames;
-    private final SerialFrameWriter<ExportFrame> output;
+    private final ParallelExrWriter output;
+    private final long started = System.nanoTime();
     private final IdentityHashMap<Object, Long> downloads = new IdentityHashMap<>();
     private final HashMap<Long, ExportFrame.Camera> cameras = new HashMap<>();
     private int peak;
     private long backpressureWaitCount;
     private long backpressureWaitNanos;
     private long backpressureWaitMaxNanos;
-    private boolean finished;
+    private boolean finished, closed;
 
     public ExrVideoWriter(ExportSession session, boolean linear) {
         this(session, linear, FlashbackExportBridge.waitPump(session));
@@ -54,15 +55,22 @@ public final class ExrVideoWriter implements VideoWriter {
         this.session = session;
         this.request = session.request;
         this.linear = linear;
-        pool = new FrameBufferPool(request.width(), request.height(), linear ? 12 : 8);
+        var plan = ExrConcurrencyPolicy.forJob(request, linear);
+        pool = new FrameBufferPool(request.width(), request.height(), linear ? 12 : 8, plan.capacity());
         frames = new FrameCoordinator<>(pool.capacity(), ExportFrame.Color::close);
-        output = new SerialFrameWriter<>("flashbackexportextras-exr-writer", pool.capacity(),
-                () -> new MultiLayerExrWriter(request.output(), request.width(), request.height(),
-                        request.options().linearDepth(), linear, request.options().transparent(), request.options().compression()),
-                ExportFrame::close, waitPump, session::cancelled);
+        FlashbackExportExtras.LOGGER.info("EXR {}x{} {} {}: workers={}, limits={}, processors={}, freeBytes={}, "
+                        + "capacity={}, frameBudget={}, estimatedWorkerBytes={}, encoderBudget={}",
+                request.width(), request.height(), linear ? "HDR" : "SDR", request.options().compression(),
+                plan.workers(), plan.limits(), plan.processors(), plan.freeBytes(), plan.capacity(),
+                FrameBufferPool.BUDGET, plan.workerBytes(), plan.encoderBudget());
+        if (plan.workerBytes() > plan.encoderBudget() || plan.frameBytes() > FrameBufferPool.BUDGET)
+            FlashbackExportExtras.LOGGER.warn("EXR needs more than the default budget for one frame, using one worker");
+        output = new ParallelExrWriter(request, linear, plan, waitPump, session::cancelled);
     }
 
     public FrameBufferPool pool() { return pool; }
+    public boolean finished() { return finished; }
+    public long published() { return output.written(); }
 
     public void beforeCapture(Runnable drainDownloads) {
         output.check();
@@ -85,12 +93,25 @@ public final class ExrVideoWriter implements VideoWriter {
         if (frames.captured() != frames.submitted())
             throw new IllegalStateException("Incomplete readback at frame " + frames.submitted());
         long start = System.nanoTime();
-        while (frames.captured() - output.written() >= pool.capacity()) output.waitStep(start);
+        try {
+            while (frames.captured() - output.written() >= pool.capacity()) output.waitStep(start);
+        } finally {
+            recordWait(start);
+        }
+    }
+
+    private void recordWait(long start) {
+        long elapsed = System.nanoTime() - start;
+        backpressureWaitCount++;
+        backpressureWaitNanos += elapsed;
+        backpressureWaitMaxNanos = Math.max(backpressureWaitMaxNanos, elapsed);
     }
 
     //? if >=26.1 {
     /*void waitForCapacity(Runnable pollDownloads, int capacity, long readbackTimeout) {
         long start = System.nanoTime();
+        long lastSubmission = frames.submitted();
+        long readbackStart = start;
         try {
             while (frames.captured() - output.written() >= capacity) {
                 output.check();
@@ -101,19 +122,20 @@ public final class ExrVideoWriter implements VideoWriter {
                 }
                 long written = output.written();
                 if (frames.captured() - written < capacity) break;
-                if (frames.submitted() == written && System.nanoTime() - start >= readbackTimeout) {
+                if (frames.submitted() != lastSubmission || frames.submitted() > written) {
+                    lastSubmission = frames.submitted();
+                    readbackStart = System.nanoTime();
+                }
+                if (frames.submitted() == written && System.nanoTime() - readbackStart >= readbackTimeout) {
                     throw new IllegalStateException("GPU readback stalled at frame " + written
                             + ": colorReady=" + frames.ready() + ", depthReady=" + (DepthCaptureState.peek(written) != null)
                             + ", captured=" + frames.captured() + ", submitted=" + frames.submitted() + ", written=" + written);
                 }
-                output.waitStep(start);
+                output.waitStep(frames.submitted() == written ? readbackStart : start);
             }
             output.check();
         } finally {
-            long elapsed = System.nanoTime() - start;
-            backpressureWaitCount++;
-            backpressureWaitNanos += elapsed;
-            backpressureWaitMaxNanos = Math.max(backpressureWaitMaxNanos, elapsed);
+            recordWait(start);
         }
     }
     *///?}
@@ -122,7 +144,9 @@ public final class ExrVideoWriter implements VideoWriter {
         frames.capture(id);
         cameras.put(id, camera);
         peak = Math.max(peak, (int)(frames.captured() - output.written()));
-        if (!linear) target.flashbackexportextras$onDownload(image -> downloads.put(image, id));
+        if (!linear) target.flashbackexportextras$onDownload(image -> {
+            if (!closed) downloads.put(image, id);
+        });
     }
 
     private long id(Object image, int width, int height) {
@@ -192,21 +216,35 @@ public final class ExrVideoWriter implements VideoWriter {
         output.finish();
         frames.verify(output.written());
         DepthCaptureState.verifyComplete(frames.submitted());
-        if (!downloads.isEmpty() || !cameras.isEmpty())
+        if (!downloads.isEmpty() || !cameras.isEmpty() || pool.borrowedCount() != 0)
             throw new IllegalStateException("Unmatched EXR data");
         if (linear) SceneLinearHdrCaptureState.verifyComplete(frames.captured(), frames.submitted());
         finished = true;
-        FlashbackExportExtras.LOGGER.info("EXR captured={}, submitted={}, written={}, peakQueue={}, peakFrameBytes={}, "
-                        + "backpressureWaits={}, backpressureWaitMs={}, backpressureWaitMaxMs={}",
-                frames.captured(), frames.submitted(), output.written(), output.peak(), peak * pool.frameBytes(),
-                backpressureWaitCount, backpressureWaitNanos / 1_000_000,
-                backpressureWaitMaxNanos / 1_000_000);
     }
 
     @Override public void close() {
-        output.close();
-        frames.discard();
-        downloads.clear();
-        cameras.clear();
+        if (closed) return;
+        closed = true;
+        try {
+            output.close();
+        } catch (RuntimeException | Error failure) {
+            session.failShutdown();
+            throw failure;
+        } finally {
+            frames.discard();
+            downloads.clear();
+            cameras.clear();
+            if (output.failure() != null)
+                FlashbackExportExtras.LOGGER.error("EXR worker failure", output.failure());
+            double seconds = (System.nanoTime() - started) / 1e9;
+            FlashbackExportExtras.LOGGER.info("EXR {} captured={}, submitted={}, encoded={}, published={}, "
+                            + "fps={}, avgEncodeMs={}, maxEncodeMs={}, peakQueue={}, peakActive={}, peakFrameBytes={}, "
+                            + "backpressureWaits={}, backpressureWaitMs={}, backpressureWaitMaxMs={}, workersStopped={}",
+                    finished ? "complete" : session.cancelled() ? "cancelled" : "failed",
+                    frames.captured(), frames.submitted(), output.encoded(), output.written(),
+                    Math.round(output.written() * 100 / seconds) / 100.0, output.avgMs(), output.maxMs(),
+                    output.peak(), output.peakActive(), peak * pool.frameBytes(), backpressureWaitCount,
+                    backpressureWaitNanos / 1_000_000, backpressureWaitMaxNanos / 1_000_000, output.terminated());
+        }
     }
 }

@@ -167,6 +167,9 @@ public class MixinGameRenderer {
     @Inject(method = "render", at = @At("HEAD"), remap = false)
     private void flashbackexportextras$releasePendingGpuResources(CallbackInfo ci) {
         DepthCaptureState.beginRenderFrame();
+        //? if >=26.1 {
+        /*com.rethinkqaq.flashbackexportextras.integration.FlashbackExportBridge.collectDeferredDownloads();
+        *///?}
         GpuExportBackendFactory.releasePendingOnRenderThread();
     }
 

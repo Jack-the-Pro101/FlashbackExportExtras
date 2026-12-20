@@ -36,6 +36,9 @@ public final class ExportSession {
     public void cancel() { if (state == State.RUNNING || state == State.DRAINING) state = State.CANCELLED; }
     public void fail() { if (!cancelled() && state != State.COMPLETED) state = State.FAILED; }
 
+    /** A cancelled job can still fail to shut down its native encoders. */
+    public void failShutdown() { if (state != State.COMPLETED) state = State.FAILED; }
+
     private void transition(State from, State to) {
         if (cancelled()) return;
         if (state != from) throw new IllegalStateException("Invalid export transition " + state + " -> " + to);
