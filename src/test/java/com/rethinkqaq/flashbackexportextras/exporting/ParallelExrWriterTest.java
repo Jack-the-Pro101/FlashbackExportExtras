@@ -9,6 +9,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -91,6 +92,17 @@ class ParallelExrWriterTest {
         assertThrows(ExportFailedException.class, () -> plan(32,0, 64L << 20));
         assertThrows(ArithmeticException.class, () -> ExrConcurrencyPolicy.calculate(
                 Integer.MAX_VALUE, Integer.MAX_VALUE, true, ExrCompression.NONE, 0, 32, free));
+    }
+
+    @Test void linuxCountsReclaimableMemory() {
+        var meminfo = List.of("MemTotal:       16196052 kB", "MemFree:          803040 kB", "MemAvailable:    4869852 kB");
+        long total = 16196052L << 10, free = 803040L << 10;
+        assertEquals(4869852L << 10, ExrConcurrencyPolicy.availableMemory(meminfo, free, total));
+        // A container's own limit wins over the host's figure.
+        assertEquals(free, ExrConcurrencyPolicy.availableMemory(meminfo, free, 4L << 30));
+        // Fall back to the JVM's figure when the kernel gives none.
+        assertEquals(free, ExrConcurrencyPolicy.availableMemory(meminfo.subList(0, 2), free, total));
+        assertEquals(free, ExrConcurrencyPolicy.availableMemory(List.of("MemAvailable: ?"), free, total));
     }
 
     private static ExrConcurrencyPolicy plan(int processors, int ceiling, long free) {

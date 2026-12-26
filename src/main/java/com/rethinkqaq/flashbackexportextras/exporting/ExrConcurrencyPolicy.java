@@ -2,8 +2,12 @@ package com.rethinkqaq.flashbackexportextras.exporting;
 
 import com.rethinkqaq.flashbackexportextras.FlashbackExportExtrasConfig.ExrCompression;
 
+import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /** Fixed for one export. Native scratch space is an estimate, not a JVM heap limit. */
@@ -20,11 +24,44 @@ public record ExrConcurrencyPolicy(int workers, int capacity, int processors, lo
     private static long freeMemory() {
         try {
             if (ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.OperatingSystemMXBean os)
-                return os.getFreeMemorySize();
+                return availableMemory(os.getFreeMemorySize(), os.getTotalMemorySize());
         } catch (UnsupportedOperationException | SecurityException | LinkageError unavailable) {
             // A stripped runtime may not include jdk.management.
         }
         return -1;
+    }
+
+    /**
+     * Changed from the original mod, which uses the JVM's figure everywhere. On Linux that figure leaves out
+     * the file cache, which the kernel frees on demand, so exports got too few workers or were refused.
+     */
+    private static long availableMemory(long free, long total) {
+        Path meminfo = Path.of("/proc/meminfo");
+        if (!Files.isReadable(meminfo)) return free;
+        try {
+            return availableMemory(Files.readAllLines(meminfo), free, total);
+        } catch (IOException unreadable) {
+            return free;
+        }
+    }
+
+    static long availableMemory(List<String> meminfo, long free, long total) {
+        long hostTotal = -1, available = -1;
+        for (String line : meminfo) {
+            if (line.startsWith("MemTotal:")) hostTotal = bytes(line);
+            else if (line.startsWith("MemAvailable:")) available = bytes(line);
+        }
+        // Inside a memory-limited container the JVM reports the container, and meminfo still reports the host.
+        return total < hostTotal ? free : Math.max(free, available);
+    }
+
+    /** Parses a line such as "MemAvailable:    8280032 kB". */
+    private static long bytes(String line) {
+        try {
+            return Long.parseLong(line.replaceAll("\\D", "")) << 10;
+        } catch (NumberFormatException unexpected) {
+            return -1;
+        }
     }
 
     static ExrConcurrencyPolicy calculate(int width, int height, boolean linear, ExrCompression compression,
