@@ -2,6 +2,21 @@
  * Flashback Export Extras
  * Copyright (C) RethinkQAQ
  *
+ * This file is part of Flashback Export Extras.
+ *
+ * Flashback Export Extras is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * Flashback Export Extras is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License along
+ * with Flashback Export Extras. If not, see <https://www.gnu.org/licenses/>.
+ *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 package com.rethinkqaq.flashbackexportextras.exporting;
@@ -22,15 +37,9 @@ public final class DepthFrameCapture implements AutoCloseable {
             this::submit);
 
     public void issueReadback(int textureId, int width, int height, long frameId,
-                              float zNear, float zFar, DepthCaptureState.Encoding encoding,
+                              ProjectionData projection, DepthCaptureState.Encoding encoding,
                               String source) {
-        final float near = zNear;
-        final float far = zFar;
-        final DepthCaptureState.Encoding depthEncoding = encoding;
-        final String depthSource = source;
-        // Metadata is attached in submit(), where the readback bytes become a
-        // frame. A map is required because up to three frames can be in flight.
-        metadataByFrame.put(frameId, new Metadata(near, far, depthEncoding, depthSource));
+        metadataByFrame.put(frameId, new Metadata(projection, encoding, source));
         try {
             readback.issue(textureId, width, height, frameId);
         } catch (RuntimeException e) {
@@ -54,7 +63,7 @@ public final class DepthFrameCapture implements AutoCloseable {
             copy.put(floats);
             copy.rewind();
             DepthCaptureState.submit(new DepthCaptureState.DepthFrame(
-                    frameId, copy, metadata.zNear, metadata.zFar,
+                    frameId, copy, metadata.projection,
                     metadata.encoding, metadata.source));
             copy = null;
         } finally {
@@ -80,7 +89,7 @@ public final class DepthFrameCapture implements AutoCloseable {
         metadataByFrame.clear();
     }
 
-    private record Metadata(float zNear, float zFar,
+    private record Metadata(ProjectionData projection,
                             DepthCaptureState.Encoding encoding, String source) {}
 }
 

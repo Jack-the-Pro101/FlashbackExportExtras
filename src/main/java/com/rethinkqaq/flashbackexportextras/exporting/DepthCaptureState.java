@@ -21,11 +21,7 @@
  */
 package com.rethinkqaq.flashbackexportextras.exporting;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
-import java.util.ArrayDeque;
-import java.util.Queue;
 
 /**
  * Shared mutable state for depth capture and camera recording.
@@ -42,9 +38,6 @@ public class DepthCaptureState {
 
     /** Render target dimensions for depth readback. */
     public static int width, height;
-
-    /** Far plane distance used during depth capture. */
-    public static volatile float depthFar = 1000.0f;
 
     /** FOV captured from GameRenderer.getProjectionMatrix (degrees). */
     public static volatile float fovDegrees = 70.0f;
@@ -76,31 +69,18 @@ public class DepthCaptureState {
     }
 
     // === Buffer pool for readback copies ===
-    private static final int POOL_CAPACITY = 4;
-    private static final Queue<FloatBuffer> bufferPool = new ArrayDeque<>();
+    private static volatile FrameBufferPool pool;
 
-    /** Acquire a FloatBuffer from the pool, or allocate a new one. */
-    public static FloatBuffer acquireBuffer() {
-        synchronized (bufferPool) {
-            FloatBuffer buf = bufferPool.poll();
-            if (buf != null) {
-                buf.clear();
-                return buf;
-            }
-        }
-        return ByteBuffer.allocateDirect(width * height * 4)
-                .order(ByteOrder.nativeOrder())
-                .asFloatBuffer();
+    public static void begin(FrameBufferPool buffers) {
+        pool = buffers;
+        active = true;
     }
 
-    /** Return a consumed FloatBuffer to the pool for reuse. */
-    public static void releaseBuffer(FloatBuffer buf) {
-        if (buf == null) return;
-        synchronized (bufferPool) {
-            if (bufferPool.size() < POOL_CAPACITY) {
-                bufferPool.add(buf);
-            }
-        }
+    public static FloatBuffer acquireBuffer() { return pool.acquire(); }
+
+    public static void releaseBuffer(FloatBuffer data) {
+        FrameBufferPool current = pool;
+        if (current != null && data != null) current.release(data);
     }
 
     public static synchronized long nextExportFrameId() {
@@ -157,25 +137,15 @@ public class DepthCaptureState {
     public static final class DepthFrame {
         public final long frameId;
         public final FloatBuffer data;
-        public final float zNear;
-        public final float zFar;
+        public final ProjectionData projection;
         public final Encoding encoding;
         public final String source;
 
-        public DepthFrame(long frameId, FloatBuffer data) {
-            this(frameId, data, 0.05f, depthFar, Encoding.STANDARD_NDC, "unknown");
-        }
-
-        public DepthFrame(long frameId, FloatBuffer data, float zNear, float zFar) {
-            this(frameId, data, zNear, zFar, Encoding.STANDARD_NDC, "unknown");
-        }
-
-        public DepthFrame(long frameId, FloatBuffer data, float zNear, float zFar,
+        public DepthFrame(long frameId, FloatBuffer data, ProjectionData projection,
                           Encoding encoding, String source) {
             this.frameId = frameId;
             this.data = data;
-            this.zNear = zNear;
-            this.zFar = zFar;
+            this.projection = projection;
             this.encoding = encoding == null ? Encoding.STANDARD_NDC : encoding;
             this.source = source == null ? "unknown" : source;
         }
@@ -193,8 +163,9 @@ public class DepthCaptureState {
         return DEPTH_QUEUE.poll(expectedFrameId);
     }
 
-    public static int queuedFrameCount() {
-        return DEPTH_QUEUE.size();
+    public static void verifyComplete(long submitted) {
+        if (pendingCaptureFrameId != -1L) throw new IllegalStateException("Depth capture still pending");
+        DEPTH_QUEUE.verifyComplete(nextExportFrameId, submitted);
     }
 
     /** Clears all state for a new export. */
@@ -205,19 +176,12 @@ public class DepthCaptureState {
         keyframeTargetFov = 70.0f;
         camX = camY = camZ = 0.0;
         camYaw = camPitch = 0.0f;
-        depthFar = 1000.0f;
         nextExportFrameId = 0;
         pendingCaptureFrameId = -1L;
         submittedCaptureFrameId = -1L;
         IrisDepthCaptureState.reset();
 
         DEPTH_QUEUE.reset();
-        synchronized (bufferPool) {
-            // Buffers in this pool come from ByteBuffer.allocateDirect(), not
-            // MemoryUtil.memAlloc(). Their native storage is JVM-owned and
-            // must only be reclaimed by the DirectByteBuffer Cleaner.
-            bufferPool.clear();
-        }
-
+        pool = null;
     }
 }

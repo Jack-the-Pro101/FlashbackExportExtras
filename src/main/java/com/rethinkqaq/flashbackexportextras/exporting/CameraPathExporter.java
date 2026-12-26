@@ -30,9 +30,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -51,27 +50,10 @@ public class CameraPathExporter {
      * GLB remains the default so existing configuration files retain their output.
      */
     public enum Format {
-        GLB("camera", "glb"),
-        USDA("camera", "usda"),
-        JSON("camera", "json"),
-        AFTER_EFFECTS_JSX("camera", "jsx"),
-        FUSION_LUA("camera_fusion", "lua");
+        GLB("glb"), USDA("usda"), JSON("json"), AFTER_EFFECTS_JSX("jsx"), FUSION_LUA("lua");
 
-        private final String fileStem;
         private final String extension;
-
-        Format(String fileStem, String extension) {
-            this.fileStem = fileStem;
-            this.extension = extension;
-        }
-
-        public String fileStem() {
-            return fileStem;
-        }
-
-        public String fileName() {
-            return fileStem + "." + extension;
-        }
+        Format(String extension) { this.extension = extension; }
 
         public String extension() {
             return extension;
@@ -278,18 +260,42 @@ public class CameraPathExporter {
         }
     }
 
-    /**
-     * Writes the sampled path through a sibling temporary file, then publishes
-     * it atomically where the file system supports atomic moves.
-     */
-    public void finish(Path outputPath, Format format) throws IOException {
-        if (frameCount == 0) return;
+    public static Path sibling(Path output, boolean directory, Format format) {
+        String name = output.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        if (!directory && dot > 0) name = name.substring(0, dot);
+        return output.resolveSibling(name + "." + format.extension());
+    }
+
+    /** A hard link publishes complete data atomically without replacing a concurrent winner. */
+    private static Path publish(Path temp, Path target) throws IOException {
+        String name = target.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        for (int n = 1; ; n++) {
+            Path candidate = n == 1 ? target : target.resolveSibling(
+                    name.substring(0, dot) + "_" + n + name.substring(dot));
+            try {
+                try {
+                    return Files.createLink(candidate, temp);
+                } catch (FileAlreadyExistsException occupied) {
+                    continue;
+                } catch (UnsupportedOperationException | IOException unsupported) {
+                    // Same-directory move without REPLACE_EXISTING for filesystems without links.
+                    return Files.move(temp, candidate);
+                }
+            } catch (FileAlreadyExistsException occupied) {
+                // Another task just published this name.
+            }
+        }
+    }
+
+    public Path finish(Path outputPath, Format format) throws IOException {
+        if (frameCount == 0) return null;
         Format resolvedFormat = format == null ? Format.GLB : format;
         Path absoluteOutput = outputPath.toAbsolutePath().normalize();
         createOutputDirectory(absoluteOutput);
         Path temporary = Files.createTempFile(absoluteOutput.getParent(),
                 "." + absoluteOutput.getFileName() + ".", ".tmp");
-        boolean published = false;
         try {
             switch (resolvedFormat) {
                 case GLB -> writeGlb(temporary);
@@ -298,15 +304,9 @@ public class CameraPathExporter {
                 case AFTER_EFFECTS_JSX -> writeAfterEffectsJsx(temporary);
                 case FUSION_LUA -> writeFusionLua(temporary);
             }
-            try {
-                Files.move(temporary, absoluteOutput, StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException ignored) {
-                Files.move(temporary, absoluteOutput, StandardCopyOption.REPLACE_EXISTING);
-            }
-            published = true;
+            return publish(temporary, absoluteOutput);
         } finally {
-            if (!published) Files.deleteIfExists(temporary);
+            Files.deleteIfExists(temporary);
         }
     }
 
@@ -350,10 +350,10 @@ public class CameraPathExporter {
         for (int i = 0; i < frameCount; i++) {
             float[] rotation = yawPitchToQuaternion(yaws.get(i), pitches.get(i));
             out.append("        ").append(i).append(": (")
-                    .append(number(rotation[3])).append(", (")
+                    .append(number(rotation[3])).append(", ")
                     .append(number(rotation[0])).append(", ")
                     .append(number(rotation[1])).append(", ")
-                    .append(number(rotation[2])).append("))")
+                    .append(number(rotation[2])).append(")")
                     .append(i + 1 == frameCount ? "\n" : ",\n");
         }
         out.append("    }\n    float focalLength.timeSamples = {\n");
@@ -409,7 +409,7 @@ public class CameraPathExporter {
 
         StringBuilder out = new StringBuilder(2048 + frameCount * 210);
         out.append("// Flashback Export Extras camera path importer\n")
-                .append("// Coordinate system: right-handed Y-up. Adjust WORLD_SCALE to match your scene.\n")
+                .append("// AE world: Minecraft X and Y are negated, Z is preserved. Adjust WORLD_SCALE to match your scene.\n")
                 .append("(function () {\n")
                 .append("    app.beginUndoGroup(\"Import Flashback Camera\");\n")
                 .append("    try {\n")
@@ -417,11 +417,15 @@ public class CameraPathExporter {
                 .append("        if (!(comp instanceof CompItem)) throw new Error(\"Select a composition before running this script.\");\n")
                 .append("        var WORLD_SCALE = 100.0;\n")
                 .append("        var camera = comp.layers.addCamera(\"Flashback Camera\", [comp.width / 2, comp.height / 2]);\n")
+                .append("        camera.startTime = 0;\n")
+                .append("        camera.inPoint = 0;\n")
+                .append("        camera.outPoint = ").append(number(frameCount / framerate)).append(";\n")
                 .append("        camera.autoOrient = AutoOrientType.NO_AUTO_ORIENT;\n")
-                .append("        var transform = camera.property(\"Transform\");\n")
-                .append("        var position = transform.property(\"Position\");\n")
-                .append("        var orientation = transform.property(\"Orientation\");\n")
-                .append("        var zoom = camera.property(\"Camera Options\").property(\"Zoom\");\n");
+                .append("        var transform = camera.property(\"ADBE Transform Group\");\n")
+                .append("        var position = transform.property(\"ADBE Position\");\n")
+                .append("        var orientation = transform.property(\"ADBE Orientation\");\n")
+                .append("        var rotationX = transform.property(\"ADBE Rotate X\");\n")
+                .append("        var zoom = camera.property(\"ADBE Camera Options Group\").property(\"ADBE Camera Zoom\");\n");
         for (int i = 0; i < frameCount; i++) {
             Vec3 position = transformedPosition(i);
             double horizontalFov = horizontalFovRadians(fovs.get(i));
@@ -429,9 +433,11 @@ public class CameraPathExporter {
             out.append("        position.setValueAtTime(").append(number(times.get(i))).append(", [comp.width / 2 + ")
                     .append(number(position.x)).append(" * WORLD_SCALE, comp.height / 2 - ")
                     .append(number(position.y)).append(" * WORLD_SCALE, ")
-                    .append(number(position.z)).append(" * WORLD_SCALE]);\n")
-                    .append("        orientation.setValueAtTime(").append(number(times.get(i))).append(", [")
-                    .append(number(-pitches.get(i))).append(", ").append(number(-yaws.get(i))).append(", 0]);\n")
+                    .append(number(-position.z)).append(" * WORLD_SCALE]);\n")
+                    .append("        orientation.setValueAtTime(").append(number(times.get(i))).append(", [0, ")
+                    .append(number(yaws.get(i))).append(", 0]);\n")
+                    .append("        rotationX.setValueAtTime(").append(number(times.get(i))).append(", ")
+                    .append(number(-pitches.get(i))).append(");\n")
                     .append("        zoom.setValueAtTime(").append(number(times.get(i))).append(", comp.width * ")
                     .append(number(zoom)).append(");\n");
         }
@@ -459,18 +465,24 @@ public class CameraPathExporter {
                 .append("local compFps = comp:GetPrefs(\"Comp.FrameFormat.Rate\") or exportFps\n")
                 .append("local frameScale = compFps / exportFps\n")
                 .append("local camera = comp:AddTool(\"Camera3D\", -32768, -32768)\n")
+                .append("if camera == nil then error(\"Could not create Camera3D\") end\n")
                 .append("camera:SetAttrs({ TOOLS_Name = \"Flashback Camera\" })\n")
-                .append("camera.AovType = 0 -- vertical angle of view\n");
+                .append("camera.AovType = 0 -- vertical angle of view\n")
+                .append("local inputs = {\"Transform3DOp.Translate.X\", \"Transform3DOp.Translate.Y\", \"Transform3DOp.Translate.Z\", \"Transform3DOp.Rotate.X\", \"Transform3DOp.Rotate.Y\", \"Transform3DOp.Rotate.Z\", \"AoV\"}\n")
+                .append("for _, id in ipairs(inputs) do\n")
+                .append("    if not camera:AddModifier(id, \"BezierSpline\") then error(\"Could not animate camera input: \" .. id) end\n")
+                .append("end\n")
+                .append("local t\n");
         for (int i = 0; i < frameCount; i++) {
             Vec3 position = transformedPosition(i);
-            out.append("local t = startFrame + ").append(i).append(" * frameScale\n")
-                    .append("camera.Transform3DOp.Translate.X[t] = ").append(number(position.x)).append("\n")
-                    .append("camera.Transform3DOp.Translate.Y[t] = ").append(number(position.y)).append("\n")
-                    .append("camera.Transform3DOp.Translate.Z[t] = ").append(number(position.z)).append("\n")
-                    .append("camera.Transform3DOp.Rotate.X[t] = ").append(number(-pitches.get(i))).append("\n")
-                    .append("camera.Transform3DOp.Rotate.Y[t] = ").append(number(-yaws.get(i))).append("\n")
-                    .append("camera.Transform3DOp.Rotate.Z[t] = 0\n")
-                    .append("camera.AoV[t] = ").append(number(fovs.get(i))).append("\n");
+            out.append("t = startFrame + ").append(i).append(" * frameScale\n")
+                    .append("camera:SetInput(\"Transform3DOp.Translate.X\", ").append(number(position.x)).append(", t)\n")
+                    .append("camera:SetInput(\"Transform3DOp.Translate.Y\", ").append(number(position.y)).append(", t)\n")
+                    .append("camera:SetInput(\"Transform3DOp.Translate.Z\", ").append(number(position.z)).append(", t)\n")
+                    .append("camera:SetInput(\"Transform3DOp.Rotate.X\", ").append(number(-pitches.get(i))).append(", t)\n")
+                    .append("camera:SetInput(\"Transform3DOp.Rotate.Y\", ").append(number(-yaws.get(i))).append(", t)\n")
+                    .append("camera:SetInput(\"Transform3DOp.Rotate.Z\", 0, t)\n")
+                    .append("camera:SetInput(\"AoV\", ").append(number(fovs.get(i))).append(", t)\n");
         }
         Files.writeString(outputPath, out, StandardCharsets.UTF_8);
     }

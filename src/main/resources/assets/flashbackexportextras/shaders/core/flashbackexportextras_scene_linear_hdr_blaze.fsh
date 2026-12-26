@@ -1,8 +1,18 @@
 #version 330
+//? if renderpearl {
+/*#extension GL_ARB_separate_shader_objects : require
+*/
+//?}
 
 uniform sampler2D InSampler;
 
+//? if renderpearl {
+/*layout(location = 0)
+*///?}
 in vec2 texCoord;
+//? if renderpearl {
+/*layout(location = 0)
+*///?}
 out vec4 fragColor;
 
 vec3 srgbDecodeSafe(vec3 color) {
@@ -18,5 +28,5 @@ vec3 srgbDecodeSafe(vec3 color) {
 
 void main() {
     vec4 color = texture(InSampler, texCoord);
-    fragColor = vec4(srgbDecodeSafe(color.rgb), 1.0);
+    fragColor = vec4(srgbDecodeSafe(color.rgb), color.a);
 }

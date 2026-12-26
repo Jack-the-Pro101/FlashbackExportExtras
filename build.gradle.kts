@@ -27,6 +27,11 @@ val requiredJava = if (sc.current.parsed >= "26.1") {
     JavaVersion.VERSION_21
 }
 
+// Opt-in, isolated client check. The smoke mod never enters a release artifact.
+val smokeApi = providers.gradleProperty("smokeApi").orNull?.takeIf { sc.current.parsed >= "26.3" }
+val smokeBare = smokeApi != null && providers.gradleProperty("smokeBare").isPresent
+val smokeDirectory = layout.buildDirectory.dir("smoke/client").get().asFile
+
 repositories {
     mavenCentral()
     maven("https://api.modrinth.com/maven") { name = "Modrinth" }
@@ -41,13 +46,18 @@ dependencies {
     loomx.applyMojangMappings()
 
 
-    val lwjglVersion = if (sc.current.parsed >= "26.1") "3.4.1" else "3.3.3"
-//    runtimeOnly("org.lwjgl:lwjgl:$lwjglVersion")
+    // Only add TinyEXR, preserving Mojang's own LWJGL core (including 3.4.3-mojang).
+    val lwjglVersion = when {
+        sc.current.parsed >= "26.3" -> "3.4.3"
+        sc.current.parsed >= "26.1" -> "3.4.1"
+        else -> "3.3.3"
+    }
 
     modImplementation("net.fabricmc:fabric-loader:${property("deps.fabric_loader")}")
     val fabricApiVersion = property("deps.fabric_api") as String
     modImplementation("net.fabricmc.fabric-api:fabric-api:$fabricApiVersion")
-    modImplementation("maven.modrinth:flashback:${property("deps.flashback")}-fabric,${sc.current.version}")
+    val flashbackMinecraftVersion = findProperty("deps.flashback_minecraft") as String? ?: sc.current.version
+    modImplementation("maven.modrinth:flashback:${property("deps.flashback")}-fabric,$flashbackMinecraftVersion")
 
     // Runtime restrictions for optional compatibility Mixins. Bundle the
     // small library so end users do not need to install another mod.
@@ -57,10 +67,17 @@ dependencies {
 
     // Optional compatibility targets: available to the compiler and local
     // development runtime, but never declared as production requirements.
-    modCompileOnly("maven.modrinth:sodium:${property("deps.sodium")}")
-    modLocalRuntime("maven.modrinth:sodium:${property("deps.sodium")}")
-    modCompileOnly("maven.modrinth:iris:${property("deps.iris")}")
-    modLocalRuntime("maven.modrinth:iris:${property("deps.iris")}")
+    val iris = "maven.modrinth:iris:${property("deps.iris")}"
+    val sodium = "maven.modrinth:sodium:${property("deps.sodium")}"
+    if (smokeBare) {
+        // Exclude Iris from Loom's interface injection as well as the runtime.
+        compileOnly(iris)
+    } else {
+        modCompileOnly(sodium)
+        modLocalRuntime(sodium)
+        modCompileOnly(iris)
+        modLocalRuntime(iris)
+    }
 
     // Iris ships JCPP as a nested jar. Loom's development runtime does not
     // expose nested mod jars on the runClient classpath, so provide the same
@@ -89,7 +106,7 @@ dependencies {
     modLocalRuntime("com.github.bawnorton.mixinsquared:mixinsquared-fabric:0.3.7-beta.1")
 
     val hdrMod = findProperty("deps.hdr_mod") as String?
-    if (!hdrMod.isNullOrBlank()) {
+    if (!smokeBare && !hdrMod.isNullOrBlank()) {
         // HDR is integrated through an optional Mixin, so its classes are now
         // regular compile/runtime dependencies for HDR-enabled versions.
         modImplementation("maven.modrinth:tycXenOB:$hdrMod")
@@ -97,9 +114,6 @@ dependencies {
         modImplementation("dev.architectury:architectury-fabric:${property("deps.architectury")}")
     }
 
-    // 26.x ships LWJGL 3.4.1. TinyEXR must use the same binding version as
-    // Minecraft's LWJGL core; mixing 3.3.3 TinyEXR with 3.4.1 core fails at
-    // runtime with EXRHeader.NoSuchFieldError (Unsafe field layout changed).
     val lwjglNatives = when {
         org.gradle.internal.os.OperatingSystem.current().isMacOsX ->
             if (org.gradle.internal.os.OperatingSystem.current().nativePrefix.contains("aarch64")) {
@@ -117,14 +131,17 @@ dependencies {
         "natives-macos-arm64"
     )
 
-    implementation(platform("org.lwjgl:lwjgl-bom:$lwjglVersion"))
-    implementation("org.lwjgl:lwjgl-tinyexr")
-    runtimeOnly("org.lwjgl:lwjgl-tinyexr::$lwjglNatives")
+    implementation("org.lwjgl:lwjgl-tinyexr:$lwjglVersion") { isTransitive = false }
+    runtimeOnly("org.lwjgl:lwjgl-tinyexr:$lwjglVersion:$lwjglNatives") { isTransitive = false }
     include("org.lwjgl:lwjgl-tinyexr:$lwjglVersion")
     lwjglNativeClassifiers.forEach { classifier ->
         include(dependencies.create("org.lwjgl:lwjgl-tinyexr:$lwjglVersion:$classifier"))
     }
 
+    if (sc.current.parsed >= "26.3") {
+        // Loom adds Iris' interface to RenderTarget in the development Minecraft jar.
+        testImplementation(iris)
+    }
     testImplementation("org.junit.jupiter:junit-jupiter:5.13.4")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
@@ -136,8 +153,26 @@ loom {
         generateRunConfig = true
         // Each Minecraft version needs an isolated Loom/Fabric runtime state.
         // Sharing `run` causes classTweaker namespace mismatches when switching versions.
-        runDirectory = rootProject.file("run/${sc.current.version}")
+        runDirectory = if (smokeApi != null) smokeDirectory else rootProject.file("run/${sc.current.version}")
         jvmArguments.add("-Dmixin.debug.export=true")
+    }
+}
+
+if (smokeApi != null) {
+    val smokeJar = tasks.register<Jar>("gpuSmokeJar") {
+        from(sourceSets.test.get().output) { include("**/smoke/**") }
+        from(rootProject.file("gradle/gpu-smoke"))
+        archiveClassifier.set("gpu-smoke")
+        destinationDirectory.set(layout.buildDirectory.dir("smoke"))
+    }
+    tasks.named<JavaExec>("runClient") {
+        classpath(smokeJar)
+        args("--graphicsBackend", smokeApi)
+        val options = smokeDirectory.resolve("options.txt")
+        doFirst {
+            options.parentFile.mkdirs()
+            if (!options.exists()) options.writeText("onboardAccessibility:false\n")
+        }
     }
 }
 
@@ -165,6 +200,7 @@ if (minecraftCompatibility != null) {
         "flashback" to (findProperty("req.flashback") as String)
     )
     val mixinResourceProperties = mapOf(
+        "dialogAccessor" to (if (sc.current.parsed >= "26.3") "SdlEventHandlerAccessor" else "AsyncFileDialogsAccessor"),
         "java" to "JAVA_${requiredJava.majorVersion}"
     )
 
@@ -176,8 +212,6 @@ if (minecraftCompatibility != null) {
             expand(resourceProperties)
         }
 
-        // The mixin list is fixed; only the Java compatibility placeholder is
-        // version-dependent.
         filesMatching("*.mixins.json") {
             expand(mixinResourceProperties)
         }
@@ -193,6 +227,8 @@ tasks.withType<Jar>().configureEach {
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+    // Keep Minecraft's Log4j test output inside the version's build directory.
+    workingDir(layout.buildDirectory.get().asFile)
 }
 
 tasks {

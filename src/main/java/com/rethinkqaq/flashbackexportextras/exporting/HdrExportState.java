@@ -34,17 +34,11 @@ package com.rethinkqaq.flashbackexportextras.exporting;
  */
 public class HdrExportState {
 
-    /** Whether HDR Mod is installed (set once at client init). */
-    private static volatile boolean hdrModLoaded = false;
-
-    /** Whether HDR is enabled in HDR Mod's config (toggled in-game). */
-    private static volatile boolean hdrModEnabled = false;
+    /** Reads HDR Mod's switch, which players can flip in game. Null when HDR Mod is not installed. */
+    private static volatile java.util.function.BooleanSupplier hdrMod;
 
     /** Whether an HDR export is currently active. */
     private static volatile boolean active = false;
-
-    /** Peak display brightness in nits (default 1000, configurable). */
-    private static volatile float peakBrightness = 1000.0f;
 
     /** Width/height of the current export render target. */
     public static volatile int width;
@@ -54,7 +48,8 @@ public class HdrExportState {
 
     /** HDR export can be offered in the UI (HDR Mod installed AND HDR enabled). */
     public static boolean isAvailable() {
-        return hdrModLoaded && hdrModEnabled;
+        var enabled = hdrMod;
+        return enabled != null && enabled.getAsBoolean();
     }
 
     /** HDR export is currently running. */
@@ -64,14 +59,10 @@ public class HdrExportState {
 
     // === Getters / setters ===
 
-    public static boolean isHdrModLoaded() { return hdrModLoaded; }
-    public static void setHdrModLoaded(boolean v) { hdrModLoaded = v; }
+    public static boolean isHdrModLoaded() { return hdrMod != null; }
 
-    public static boolean isHdrModEnabled() { return hdrModEnabled; }
-    public static void setHdrModEnabled(boolean v) { hdrModEnabled = v; }
-
-    public static float getPeakBrightness() { return peakBrightness; }
-    public static void setPeakBrightness(float v) { peakBrightness = v; }
+    /** Called once at client start when HDR Mod is installed. */
+    public static void connect(java.util.function.BooleanSupplier enabled) { hdrMod = enabled; }
 
     // === Activation ===
 

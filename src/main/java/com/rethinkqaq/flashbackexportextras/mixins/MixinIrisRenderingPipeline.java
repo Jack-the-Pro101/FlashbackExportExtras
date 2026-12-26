@@ -10,9 +10,12 @@
  * option) any later version.
  *
  * Flashback Export Extras is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
- * or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
- * License for more details.
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License along
+ * with Flashback Export Extras. If not, see <https://www.gnu.org/licenses/>.
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
@@ -29,7 +32,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /** Optional Iris bridge. The mixin is only applied when Iris is loaded. */
 @Restriction(require = @Condition(
         value = "iris",
-        //? if >=26.1 {
+        //? if renderpearl {
+        /*versionPredicates = ">=1.12 <1.13"
+        *//*?} elif >=26.1 {*/
         /*versionPredicates = ">=1.11 <1.12"
         *//*?} elif >=1.21.11 {*/
         /*versionPredicates = ">=1.10 <1.11"

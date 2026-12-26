@@ -81,6 +81,7 @@ final class OpenGlFrameReadback implements AutoCloseable {
             GL11.glGetTexImage(GL11.GL_TEXTURE_2D, 0, readFormat, pixelType, 0L);
             frameIds[index] = frameId;
             fences[index] = GL32.glFenceSync(GL32.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (fences[index] == 0) throw new IllegalStateException("Failed to fence " + label);
         } finally {
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, oldTexture);
             GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, oldPbo);
@@ -124,13 +125,20 @@ final class OpenGlFrameReadback implements AutoCloseable {
                     byteSize, null);
             if (mapped == null) throw new IllegalStateException("Failed to map " + label + " PBO");
             try {
-                copy = MemoryUtil.memAlloc((int) byteSize);
+                // Depth consumes a borrowed view synchronously. Color callbacks own their copy.
+                if (readFormat == GL11.GL_DEPTH_COMPONENT) {
+                    frameConsumer.accept(frameIds[index], mapped);
+                    return true;
+                }
+                copy = MemoryUtil.memAlloc(Math.toIntExact(byteSize));
                 MemoryUtil.memCopy(MemoryUtil.memAddress(mapped), MemoryUtil.memAddress(copy), byteSize);
                 copy.rewind();
                 frameConsumer.accept(frameIds[index], copy);
                 copy = null;
             } finally {
-                GL15.glUnmapBuffer(GL21.GL_PIXEL_PACK_BUFFER);
+                if (!GL15.glUnmapBuffer(GL21.GL_PIXEL_PACK_BUFFER)) {
+                    throw new IllegalStateException("Corrupt " + label + " readback");
+                }
             }
         } finally {
             if (copy != null) MemoryUtil.memFree(copy);
@@ -174,9 +182,13 @@ final class OpenGlFrameReadback implements AutoCloseable {
 
     boolean release() {
         RenderSystem.assertOnRenderThread();
-        collectReady(0L);
-        for (long fence : fences) {
-            if (fence != 0L) return false;
+        // Never deliver a cancelled session's data to the next export.
+        for (int i = 0; i < BUFFER_COUNT; i++) {
+            if (fences[i] == 0L) continue;
+            int result = GL32.glClientWaitSync(fences[i], GL32.GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+            if (result == GL32.GL_TIMEOUT_EXPIRED) return false;
+            GL32.glDeleteSync(fences[i]);
+            fences[i] = 0L;
         }
         for (int i = 0; i < BUFFER_COUNT; i++) {
             if (pboIds[i] != 0) {

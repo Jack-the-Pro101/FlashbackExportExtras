@@ -21,6 +21,8 @@
  */
 package com.rethinkqaq.flashbackexportextras.gpu;
 
+import com.rethinkqaq.flashbackexportextras.exporting.ProjectionData;
+
 //? if <26.1 {
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
@@ -55,7 +57,7 @@ public final class LegacyOpenGlExportBackend implements GpuExportBackend {
         *//*?}*/
     }
     @Override
-    public void captureDepth(RenderTarget target, int width, int height, float depthFar, long frameId) {
+    public void captureDepth(RenderTarget target, int width, int height, ProjectionData projection, long frameId) {
         if (target == null || !target.useDepth) {
             throw new IllegalStateException("Legacy depth target is unavailable for frame " + frameId);
         }
@@ -65,26 +67,19 @@ public final class LegacyOpenGlExportBackend implements GpuExportBackend {
             throw new IllegalStateException("Legacy depth texture is unavailable for frame " + frameId);
         }
         depthCapture.issueReadback(textureId, width, height, frameId,
-                0.05f, depthFar, DepthCaptureState.Encoding.STANDARD_NDC,
+                projection, DepthCaptureState.Encoding.STANDARD_NDC,
                 "Minecraft legacy depth");
     }
 
     @Override
     public void captureHdr(RenderTarget target, int width, int height,
-                           float peakBrightness, long frameId) {
-        // Default to PQ (HDR10) for backwards compatibility
-        captureHdr(target, width, height, peakBrightness, frameId, 11);
-    }
-
-    @Override
-    public void captureHdr(RenderTarget target, int width, int height,
-                           float peakBrightness, long frameId, int transferFunction) {
+                           float paperWhite, float peakBrightness, long frameId, int transferFunction) {
         /*? if hdr {*/
         if (target == null || hdrReadbackFailed) return;
         try {
             if (hdrShader == null) hdrShader = new com.rethinkqaq.flashbackexportextras.exporting.HdrColorTransformShader();
             if (hdrCapture == null) hdrCapture = new com.rethinkqaq.flashbackexportextras.exporting.HdrFrameCapture();
-            int hdrTexture = hdrShader.render(colorTextureId(target), peakBrightness, transferFunction);
+            int hdrTexture = hdrShader.render(colorTextureId(target), paperWhite, peakBrightness, transferFunction);
             hdrCapture.issueReadback(hdrTexture, width, height, frameId);
         } catch (RuntimeException e) {
             hdrReadbackFailed = true;

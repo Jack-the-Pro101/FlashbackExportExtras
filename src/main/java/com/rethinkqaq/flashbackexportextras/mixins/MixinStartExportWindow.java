@@ -22,24 +22,31 @@
 package com.rethinkqaq.flashbackexportextras.mixins;
 
 import com.moulberry.flashback.configuration.FlashbackConfigV1;
-import com.moulberry.flashback.combo_options.VideoCodec;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.rethinkqaq.flashbackexportextras.integration.ExportFailureWindow;
+import com.rethinkqaq.flashbackexportextras.integration.FlashbackExportBridge;
+import com.rethinkqaq.flashbackexportextras.integration.RateControlUi;
 import com.moulberry.flashback.state.EditorState;
 import com.rethinkqaq.flashbackexportextras.FlashbackExportExtrasConfig;
 import com.rethinkqaq.flashbackexportextras.FlashbackExportExtrasConfig.ExportMode;
 import com.rethinkqaq.flashbackexportextras.exporting.CameraPathExporter;
 import com.rethinkqaq.flashbackexportextras.exporting.HdrExportState;
-//? if hdr {
-import com.rethinkqaq.flashbackexportextras.exporting.HdrVideoWriter;
-//?}
+import com.rethinkqaq.flashbackexportextras.exporting.HdrEncoding;
 import com.rethinkqaq.flashbackexportextras.gpu.GpuExportBackendFactory;
 import imgui.moulberry90.ImGui;
+import imgui.moulberry90.flag.ImGuiCol;
 import imgui.moulberry90.type.ImString;
 import net.minecraft.client.resources.language.I18n;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
 
 import java.util.concurrent.CompletableFuture;
 import java.time.LocalDateTime;
@@ -55,6 +62,14 @@ import com.moulberry.flashback.exporting.ExportSettings;
 @Mixin(value = com.moulberry.flashback.editor.ui.windows.StartExportWindow.class, remap = false)
 public class MixinStartExportWindow {
 
+    @Shadow @Final private static int[] startEndTick;
+
+    @WrapMethod(method = "createExportSettings", remap = false)
+    private static CompletableFuture<ExportSettings> flashbackexportextras$choose(String name, FlashbackConfigV1 config,
+            Operation<CompletableFuture<ExportSettings>> original) {
+        return FlashbackExportBridge.choose(name, config, startEndTick, () -> original.call(name, config));
+    }
+
     private static final ImString EXR_OUTPUT_NAME = new ImString("", 128);
     private static boolean exrOutputNameInitialized;
     private static final DateTimeFormatter EXR_DEFAULT_NAME_FORMAT =
@@ -64,42 +79,15 @@ public class MixinStartExportWindow {
     @Inject(method = "open", at = @At("HEAD"), remap = false)
     private static void flashbackexportextras$resetOutputNameOnOpen(CallbackInfo ci) {
         exrOutputNameInitialized = false;
-    }
-
-    /** Trace the asynchronous folder/file selection before an ExportJob exists. */
-    @Inject(method = "createExportSettings", at = @At("RETURN"), remap = false)
-    private static void flashbackexportextras$traceExportSettings(String jobName, FlashbackConfigV1 config,
-                                                           CallbackInfoReturnable<CompletableFuture<ExportSettings>> cir) {
-        // The settings future reads the codec fields only after the dialog
-        // completes, so clamping here covers every export start path.
-        flashbackexportextras$sanitizeInternalExport(config);
-        CompletableFuture<ExportSettings> future = cir.getReturnValue();
-        com.rethinkqaq.flashbackexportextras.FlashbackExportExtras.LOGGER.info(
-                "Export settings request created: jobName={}, container={}, future={}",
-                jobName, config.internalExport.container, future != null);
-        if (future == null) {
-            com.rethinkqaq.flashbackexportextras.FlashbackExportExtras.LOGGER.warn(
-                    "Export settings request returned null future");
-            return;
+        var prefs = FlashbackExportExtrasConfig.INSTANCE;
+        if (prefs.applyStereoDefault) {
+            com.moulberry.flashback.Flashback.getConfig().internalExport.stereoAudio = true;
+            prefs.applyStereoDefault = false;
+            FlashbackExportExtrasConfig.save();
         }
-        future.whenComplete((settings, error) -> {
-            if (error != null) {
-                com.rethinkqaq.flashbackexportextras.FlashbackExportExtras.LOGGER.error(
-                        "Export settings future failed", error);
-            } else if (settings == null) {
-                com.rethinkqaq.flashbackexportextras.FlashbackExportExtras.LOGGER.warn(
-                        "Export settings future completed with null; export was cancelled or file dialog failed");
-            } else {
-                com.rethinkqaq.flashbackexportextras.FlashbackExportExtras.LOGGER.info(
-                        "Export settings ready: output={}, container={}, resolution={}x{}, framerate={}",
-                        settings.output(), settings.container(), settings.resolutionX(), settings.resolutionY(),
-                        settings.framerate());
-            }
-        });
     }
 
-    // === Format selector: injected at start of renderVideoOptions ===
-
+    /** Draw only the controls relevant to the selected output. */
     @Inject(method = "renderVideoOptions", at = @At("HEAD"), remap = false, cancellable = true)
     private static void addFormatSelector(EditorState editorState, FlashbackConfigV1 config,
                                            CallbackInfo ci) {
@@ -118,54 +106,10 @@ public class MixinStartExportWindow {
             FlashbackExportExtrasConfig.save();
         }
 
-        if (FlashbackExportExtrasConfig.INSTANCE.getExportMode() != ExportMode.EXR) {
-            // Audio directionality option for all video exports (EXR has no audio)
-            boolean stereo = FlashbackExportExtrasConfig.INSTANCE.forceStereoAudio;
-            if (ImGui.checkbox(I18n.get("flashbackexportextras.stereo_audio"), stereo)) {
-                FlashbackExportExtrasConfig.INSTANCE.forceStereoAudio = !stereo;
-                FlashbackExportExtrasConfig.save();
-            }
-            if (ImGui.isItemHovered()) {
-                ImGui.setTooltip(I18n.get("flashbackexportextras.stereo_audio_tooltip"));
-            }
-            if (stereo && config.internalExport.recordAudio) {
-                // The export audio is rendered through an OpenAL loopback
-                // device whose layout follows stereoAudio: mono collapses
-                // all spatial directionality at capture time.
-                config.internalExport.stereoAudio = true;
-            }
-        }
-
         if (FlashbackExportExtrasConfig.INSTANCE.getExportMode() == ExportMode.EXR) {
-            // Force container to PNG_SEQUENCE (triggers folder picker)
-            config.internalExport.container =
-                    com.moulberry.flashback.combo_options.VideoContainer.PNG_SEQUENCE;
-
-            // Flashback 0.43.4's built-in depth-map export replaces the
-            // startDownload call in doExport with tryDepthDownload(), which
-            // bypasses this mod's entire EXR capture chain. Our EXR output
-            // embeds per-frame depth already, so force the classic path.
-            /*? if >=26.1 {*/
-            /*config.internalExport.depthMap = false;
-            *//*?}*/
-
-            // Flashback still builds a complete ExportSettings object for a
-            // PNG_SEQUENCE export before our ExportJob writer redirect runs.
-            // Since EXR mode cancels Flashback's renderVideoOptions (including
-            // the encoder-index reset it performs on container changes), keep
-            // the codec fields in a consistent state here. The EXR writer
-            // ignores the codec entirely, so always reset the encoder index —
-            // index 0 is the only value guaranteed valid for whichever codec
-            // the settings builder resolves for PNG_SEQUENCE.
-            flashbackexportextras$sanitizeInternalExport(config);
-            if (config.internalExport.selectedVideoEncoder != null
-                    && config.internalExport.selectedVideoEncoder.length > 0) {
-                config.internalExport.selectedVideoEncoder[0] = 0;
+            if (FlashbackExportBridge.panorama(config)) {
+                ImGui.textWrapped(I18n.get("flashbackexportextras.exr_panorama"));
             }
-
-            // Force SSAA off
-            config.internalExport.ssaa = false;
-
             ImGui.spacing();
             ImGui.textWrapped(I18n.get("flashbackexportextras.exr_info"));
 
@@ -190,6 +134,27 @@ public class MixinStartExportWindow {
             if (ImGui.isItemHovered()) {
                 ImGui.setTooltip(I18n.get("flashbackexportextras.exr_output_name_tooltip"));
             }
+
+            boolean sky = editorState == null || editorState.replayVisuals.renderSky;
+            var prefs = FlashbackExportExtrasConfig.INSTANCE;
+            boolean log = prefs.getExrColorEncoding().isLog() && HdrExportState.isAvailable()
+                    && GpuExportBackendFactory.get().supportsSceneLinearHdr();
+            if (sky || log) ImGui.beginDisabled();
+            if (ImGui.checkbox(I18n.get("flashbackexportextras.transparent"),
+                    !sky && !log && prefs.exrTransparentBackground)) {
+                prefs.exrTransparentBackground = !prefs.exrTransparentBackground;
+                FlashbackExportExtrasConfig.save();
+            }
+            if (sky || log) ImGui.endDisabled();
+            if (log) ImGui.textWrapped(I18n.get("flashbackexportextras.exr_log_alpha"));
+            else if (sky || prefs.exrTransparentBackground)
+                ImGui.textWrapped(I18n.get(sky ? "flashbackexportextras.disable_sky" : "flashbackexportextras.alpha_note"));
+
+            // Color channels are always 16-bit float. The saved video depth is left alone.
+            ImGui.beginDisabled();
+            if (ImGui.beginCombo(I18n.get("flashbackexportextras.bit_depth"),
+                    I18n.get("flashbackexportextras.bit_depth_exr"))) ImGui.endCombo();
+            ImGui.endDisabled();
 
             // Depth linearization option
             boolean lin = FlashbackExportExtrasConfig.INSTANCE.depthLinearizeWorldSpace;
@@ -284,170 +249,133 @@ public class MixinStartExportWindow {
         /*? if hdr {*/
         // === HDR Export options (only shown when HDR Mod is available) ===
         if (HdrExportState.isAvailable() && GpuExportBackendFactory.get().supportsHdr()) {
-            ExportMode currentMode = FlashbackExportExtrasConfig.INSTANCE.getExportMode();
-            if (currentMode == ExportMode.HDR10 || currentMode == ExportMode.S_LOG3) {
-                // The HDR video pipeline hooks the same startDownload call as
-                // EXR mode; Flashback's built-in depth-map path would bypass
-                // it and the export would fail its readback verification.
-                /*? if >=26.1 {*/
-                /*config.internalExport.depthMap = false;
-                *//*?}*/
-            }
             ImGui.spacing();
-
-            // H.264 hardware encoders are 8-bit only and cannot carry 10-bit
-            // HDR: block the HDR modes instead of silently exporting SDR.
-            boolean h264Hardware = HdrVideoWriter.isH264HardwareEncoder(
-                    flashbackexportextras$selectedEncoderName());
-            if (h264Hardware && (FlashbackExportExtrasConfig.INSTANCE.getExportMode() == ExportMode.HDR10
-                    || FlashbackExportExtrasConfig.INSTANCE.getExportMode() == ExportMode.S_LOG3)) {
-                FlashbackExportExtrasConfig.INSTANCE.setExportMode(ExportMode.VIDEO);
-                FlashbackExportExtrasConfig.save();
+            int bits = flashbackexportextras$bitDepthCombo();
+            boolean tooShallow = bits < HdrEncoding.MIN_BITS;
+            if (tooShallow) ImGui.beginDisabled();
+            flashbackexportextras$hdrModeCheckbox(ExportMode.HDR10, "flashbackexportextras.hdr_export");
+            flashbackexportextras$hdrModeCheckbox(ExportMode.S_LOG3, "flashbackexportextras.slog3_export");
+            if (tooShallow) ImGui.endDisabled();
+            else if (!FlashbackExportExtrasConfig.INSTANCE.getExportMode().isHdrVideo()) {
+                ImGui.textWrapped(I18n.get("flashbackexportextras.bit_depth_unused"));
             }
-            if (h264Hardware) {
-                ImGui.textWrapped(I18n.get("flashbackexportextras.hdr_h264_hw_note"));
-                ImGui.spacing();
-            }
-
-            ImGui.beginDisabled(h264Hardware);
-
-            // HDR10 Export option
-            boolean hdr10 = FlashbackExportExtrasConfig.INSTANCE.getExportMode() == ExportMode.HDR10;
-            if (ImGui.checkbox(I18n.get("flashbackexportextras.hdr_export"), hdr10)) {
-                FlashbackExportExtrasConfig.INSTANCE.setExportMode(hdr10 ? ExportMode.VIDEO : ExportMode.HDR10);
-                FlashbackExportExtrasConfig.save();
-            }
-            if (ImGui.isItemHovered()) {
-                ImGui.setTooltip(I18n.get("flashbackexportextras.hdr_export_tooltip"));
-            }
-
-            // S-Log3 Export option
-            boolean slog3 = FlashbackExportExtrasConfig.INSTANCE.getExportMode() == ExportMode.S_LOG3;
-            if (ImGui.checkbox(I18n.get("flashbackexportextras.slog3_export"), slog3)) {
-                FlashbackExportExtrasConfig.INSTANCE.setExportMode(slog3 ? ExportMode.VIDEO : ExportMode.S_LOG3);
-                FlashbackExportExtrasConfig.save();
-            }
-            if (ImGui.isItemHovered()) {
-                ImGui.setTooltip(I18n.get("flashbackexportextras.slog3_export_tooltip"));
-            }
-
-            ImGui.endDisabled();
-
-            // Shared encoder settings for HDR10 / S-Log3 video export
-            ExportMode hdrMode = FlashbackExportExtrasConfig.INSTANCE.getExportMode();
-            if (hdrMode == ExportMode.HDR10 || hdrMode == ExportMode.S_LOG3) {
-                if (hdrMode == ExportMode.HDR10) {
-                    // Peak brightness slider (PQ only — S-Log3 is scene-referred)
-                    int[] peak = {FlashbackExportExtrasConfig.INSTANCE.hdrPeakBrightness};
-                    if (ImGui.sliderInt(I18n.get("flashbackexportextras.hdr_peak_brightness"), peak, 500, 4000)) {
-                        FlashbackExportExtrasConfig.INSTANCE.hdrPeakBrightness = peak[0];
-                        HdrExportState.setPeakBrightness((float) peak[0]);
-                        FlashbackExportExtrasConfig.save();
-                    }
-                    if (ImGui.isItemHovered()) {
-                        ImGui.setTooltip(I18n.get("flashbackexportextras.hdr_peak_brightness_tooltip"));
-                    }
-                }
-
-                // FFmpeg quality preset combo
-                String preset = FlashbackExportExtrasConfig.INSTANCE.getHdrQualityPreset();
-                if (ImGui.beginCombo(I18n.get("flashbackexportextras.hdr_quality_preset"), preset)) {
-                    for (String candidate : FlashbackExportExtrasConfig.HDR_QUALITY_PRESETS) {
-                        if (ImGui.selectable(candidate, candidate.equals(preset))) {
-                            FlashbackExportExtrasConfig.INSTANCE.hdrQualityPreset = candidate;
-                            FlashbackExportExtrasConfig.save();
-                        }
-                    }
-                    ImGui.endCombo();
-                }
-                if (ImGui.isItemHovered()) {
-                    ImGui.setTooltip(I18n.get("flashbackexportextras.hdr_quality_preset_tooltip"));
-                }
-
-                // Constant-quality slider (CRF/CQ — encoders that support it)
-                int[] crf = {FlashbackExportExtrasConfig.INSTANCE.hdrCrf};
-                if (ImGui.sliderInt(I18n.get("flashbackexportextras.hdr_crf"), crf, 0, 51)) {
-                    FlashbackExportExtrasConfig.INSTANCE.hdrCrf = crf[0];
-                    FlashbackExportExtrasConfig.save();
-                }
-                if (ImGui.isItemHovered()) {
-                    ImGui.setTooltip(I18n.get("flashbackexportextras.hdr_crf_tooltip"));
-                }
-
-                // Encoders without CRF use Flashback's own bitrate field,
-                // which renders below this block (renderVideoOptions HEAD).
-                ImGui.textWrapped(I18n.get("flashbackexportextras.hdr_bitrate_hint"));
-
-                ImGui.spacing();
-                ImGui.textWrapped(I18n.get("flashbackexportextras.hdr_codec_note"));
+            if (FlashbackExportExtrasConfig.INSTANCE.getExportMode().isHdrVideo()) {
+                flashbackexportextras$hdrVideoOptions(config);
             }
         }
         /*?}*/
     }
 
-    /**
-     * Keeps Flashback's internal codec fields consistent. Flashback's
-     * settings builder resolves the effective codec against the container:
-     * when the saved codec is not in {@code container.getSupportedVideoCodecs}
-     * it silently falls back to that list's first entry — a codec that may
-     * have far fewer encoders than the saved one. A stale
-     * {@code selectedVideoEncoder} index then makes createExportSettings fail
-     * with an ArrayIndexOutOfBoundsException inside its settings future (a
-     * silent no-op after the folder dialog). EXR mode also cancels
-     * renderVideoOptions, which is where Flashback normally resets the index,
-     * so mirror the builder's codec resolution and clamp the index against it.
-     */
-    private static void flashbackexportextras$sanitizeInternalExport(FlashbackConfigV1 config) {
-        if (config == null || config.internalExport == null) return;
-        com.moulberry.flashback.configuration.FlashbackConfigV1.SubcategoryInternalExport internal =
-                config.internalExport;
-        if (internal.videoCodec == null) {
-            internal.videoCodec = VideoCodec.H264;
-        }
-        VideoCodec effective = internal.videoCodec;
-        if (internal.container != null) {
-            try {
-                VideoCodec[] supported = internal.container.getSupportedVideoCodecs(false);
-                if (supported != null && supported.length > 0
-                        && !java.util.Arrays.asList(supported).contains(effective)) {
-                    effective = supported[0];
+    /** Returns the selected depth. HDR modes need 10 bits, so choosing 8 returns to standard video. */
+    @Unique
+    private static int flashbackexportextras$bitDepthCombo() {
+        var prefs = FlashbackExportExtrasConfig.INSTANCE;
+        int bits = prefs.getVideoBitDepth();
+        if (ImGui.beginCombo(I18n.get("flashbackexportextras.bit_depth"),
+                I18n.get("flashbackexportextras.bit_depth_value", bits))) {
+            for (int candidate : FlashbackExportExtrasConfig.BIT_DEPTHS) {
+                if (ImGui.selectable(I18n.get("flashbackexportextras.bit_depth_value", candidate), candidate == bits)) {
+                    prefs.videoBitDepth = candidate;
+                    if (candidate < HdrEncoding.MIN_BITS && prefs.getExportMode().isHdrVideo()) {
+                        prefs.setExportMode(ExportMode.VIDEO);
+                    }
+                    FlashbackExportExtrasConfig.save();
                 }
-            } catch (Throwable ignored) {
-                // Fall back to clamping against the saved codec below.
+            }
+            ImGui.endCombo();
+        }
+        if (ImGui.isItemHovered()) ImGui.setTooltip(I18n.get("flashbackexportextras.bit_depth_tooltip"));
+        bits = prefs.getVideoBitDepth();
+        ImGui.textWrapped(I18n.get(HdrEncoding.isLossless(bits)
+                ? "flashbackexportextras.bit_depth_lossless" : "flashbackexportextras.bit_depth_" + bits));
+        return bits;
+    }
+
+    @Unique
+    private static void flashbackexportextras$hdrModeCheckbox(ExportMode mode, String key) {
+        boolean selected = FlashbackExportExtrasConfig.INSTANCE.getExportMode() == mode;
+        if (ImGui.checkbox(I18n.get(key), selected)) {
+            FlashbackExportExtrasConfig.INSTANCE.setExportMode(selected ? ExportMode.VIDEO : mode);
+            FlashbackExportExtrasConfig.save();
+        }
+        if (ImGui.isItemHovered()) ImGui.setTooltip(I18n.get(key + "_tooltip"));
+    }
+
+    /** Offer only the controls the selected encoder honours. Flashback draws its own pickers below. */
+    @Unique
+    private static void flashbackexportextras$hdrVideoOptions(FlashbackConfigV1 config) {
+        var prefs = FlashbackExportExtrasConfig.INSTANCE;
+        String problem = FlashbackExportBridge.hdrProblem(config, prefs.getExportMode());
+        if (problem != null) {
+            ImGui.pushStyleColor(ImGuiCol.Text, 1.0f, 0.6f, 0.35f, 1.0f);
+            ImGui.textWrapped(problem);
+            ImGui.popStyleColor();
+        }
+
+        if (prefs.getExportMode() == ExportMode.HDR10) {
+            int[] white = {prefs.getHdrPaperWhite()};
+            if (ImGui.sliderInt(I18n.get("flashbackexportextras.hdr_paper_white"), white, 80, 480)) prefs.hdrPaperWhiteNits = white[0];
+            // Dragging reports a change every frame. Write the file once.
+            if (ImGui.isItemDeactivatedAfterEdit()) FlashbackExportExtrasConfig.save();
+            if (ImGui.isItemHovered()) ImGui.setTooltip(I18n.get("flashbackexportextras.hdr_paper_white_tooltip"));
+
+            int[] peak = {prefs.getHdrPeakBrightness()};
+            if (ImGui.sliderInt(I18n.get("flashbackexportextras.hdr_peak_brightness"), peak, 500, 4000)) prefs.hdrPeakBrightness = peak[0];
+            if (ImGui.isItemDeactivatedAfterEdit()) FlashbackExportExtrasConfig.save();
+            if (ImGui.isItemHovered()) ImGui.setTooltip(I18n.get("flashbackexportextras.hdr_peak_brightness_tooltip"));
+        }
+
+        String encoder = HdrEncoding.resolve(FlashbackExportBridge.videoEncoder(config), prefs.getVideoBitDepth());
+        var family = HdrEncoding.Family.of(encoder);
+        // 14 and 16-bit are always lossless. The depth note above explains it.
+        if (family == null || family == HdrEncoding.Family.FFV1) return;
+        ImGui.textWrapped(I18n.get("flashbackexportextras.hdr_encoder_used", encoder));
+        if (family.preset) {
+            String preset = prefs.getHdrQualityPreset();
+            if (ImGui.beginCombo(I18n.get("flashbackexportextras.hdr_quality_preset"), preset)) {
+                for (String candidate : FlashbackExportExtrasConfig.HDR_QUALITY_PRESETS) {
+                    if (ImGui.selectable(candidate, candidate.equals(preset))) {
+                        prefs.hdrQualityPreset = candidate;
+                        FlashbackExportExtrasConfig.save();
+                    }
+                }
+                ImGui.endCombo();
+            }
+            if (ImGui.isItemHovered()) {
+                ImGui.setTooltip(I18n.get("flashbackexportextras.hdr_quality_preset_tooltip"));
             }
         }
-        String[] encoders = effective.getEncoders();
-        int[] selection = internal.selectedVideoEncoder;
-        if (selection == null || selection.length == 0) {
-            internal.selectedVideoEncoder = new int[]{0};
-        } else if (encoders == null || encoders.length == 0
-                || selection[0] < 0 || selection[0] >= encoders.length) {
-            // Stale index (e.g. left over from a video export with a codec
-            // that had more encoders) — reset to the always-valid first entry.
-            selection[0] = 0;
+        RateControlUi.render(prefs, family);
+        if (family == HdrEncoding.Family.X264) {
+            ImGui.textWrapped(I18n.get("flashbackexportextras.hdr_x264_note"));
         }
     }
 
-    /**
-     * Reads the encoder Flashback's export window currently has selected
-     * ({@code internalExport.selectedVideoEncoder} indexes the selected
-     * codec's encoder list), or null when no explicit encoder is chosen.
-     */
-    private static String flashbackexportextras$selectedEncoderName() {
-        try {
-            com.moulberry.flashback.configuration.FlashbackConfigV1 config =
-                    com.moulberry.flashback.Flashback.getConfig();
-            if (config == null || config.internalExport == null) return null;
-            com.moulberry.flashback.combo_options.VideoCodec codec = config.internalExport.videoCodec;
-            int[] selection = config.internalExport.selectedVideoEncoder;
-            if (codec == null || selection == null || selection.length == 0) return null;
-            String[] encoders = codec.getEncoders();
-            int index = selection[0];
-            if (encoders == null || index < 0 || index >= encoders.length) return null;
-            return encoders[index];
-        } catch (Throwable t) {
-            return null;
-        }
+    // === HDR video has its own rate control, so Flashback's unused bitrate controls are hidden ===
+
+    @Unique
+    private static boolean flashbackexportextras$ownRateControl() {
+        return HdrExportState.isAvailable() && FlashbackExportExtrasConfig.INSTANCE.getExportMode().isHdrVideo();
+    }
+
+    @WrapOperation(method = "renderVideoOptions", at = @At(value = "INVOKE",
+            target = "Limgui/moulberry90/ImGui;checkbox(Ljava/lang/String;Z)Z"), remap = false)
+    private static boolean flashbackexportextras$hideMaximumBitrate(String label, boolean active, Operation<Boolean> original) {
+        if (flashbackexportextras$ownRateControl() && label.equals(I18n.get("flashback.use_maximum_bitrate"))) return false;
+        return original.call(label, active);
+    }
+
+    @WrapOperation(method = "renderVideoOptions", at = @At(value = "INVOKE",
+            target = "Limgui/moulberry90/ImGui;inputText(Ljava/lang/String;Limgui/moulberry90/type/ImString;)Z"), remap = false)
+    private static boolean flashbackexportextras$hideBitrate(String label, ImString value, Operation<Boolean> original) {
+        if (flashbackexportextras$ownRateControl() && label.equals(I18n.get("flashback.bitrate"))) return false;
+        return original.call(label, value);
+    }
+
+    /** Flashback renders this window every editor frame, even while it is closed. */
+    @Inject(method = "render", at = @At("HEAD"), remap = false)
+    private static void flashbackexportextras$renderFailure(CallbackInfo ci) {
+        ExportFailureWindow.render();
     }
 
     // === Camera path options: injected before the start/queue buttons ===

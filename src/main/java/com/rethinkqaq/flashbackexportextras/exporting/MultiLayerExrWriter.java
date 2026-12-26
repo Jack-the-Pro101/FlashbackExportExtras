@@ -21,12 +21,13 @@
  */
 package com.rethinkqaq.flashbackexportextras.exporting;
 
-import com.mojang.blaze3d.platform.NativeImage;
+
 import com.rethinkqaq.flashbackexportextras.FlashbackExportExtras;
-import com.rethinkqaq.flashbackexportextras.FlashbackExportExtrasConfig;
+import com.rethinkqaq.flashbackexportextras.FlashbackExportExtrasConfig.ExrColorEncoding;
 import com.rethinkqaq.flashbackexportextras.FlashbackExportExtrasConfig.ExrCompression;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.tinyexr.EXRChannelInfo;
 import org.lwjgl.util.tinyexr.EXRAttribute;
 import org.lwjgl.util.tinyexr.EXRHeader;
@@ -50,7 +51,7 @@ import java.util.List;
  * Perf: All native buffers and EXR structs are pre-allocated once and reused
  * across frames to eliminate per-frame allocation overhead (~40MB/frame).
  */
-public class MultiLayerExrWriter implements AutoCloseable {
+public class MultiLayerExrWriter implements FrameWriter<ExportFrame> {
 
     private static final int NUM_CHANNELS = 5;
     private static final float INV_255 = 1.0f / 255.0f;
@@ -68,37 +69,35 @@ public class MultiLayerExrWriter implements AutoCloseable {
     private final int width;
     private final int height;
     private final boolean linearizeDepth;
-    private final boolean sceneLinearHdr;
-    private final boolean sLog3Encoding;
-    private final boolean acesCctEncoding;
+    private final ExrColorEncoding encoding;
+    private final boolean transparent;
     private final int compressionType;
     private int frameCount;
     private boolean closed = false;
 
     // === Pre-allocated pixel buffers (reused every frame) ===
-    private final FloatBuffer rBuf, gBuf, bBuf, aBuf, zBuf;
+    private FloatBuffer rBuf, gBuf, bBuf, aBuf, zBuf;
 
     // === Pre-allocated EXR data structures ===
-    private final EXRHeader header;
-    private final EXRImage image;
-    private final EXRChannelInfo.Buffer channelInfo;
-    private final IntBuffer pixelTypes;
-    private final IntBuffer requestedTypes;
-    private final PointerBuffer imagePtrs;
-    private final List<ByteBuffer> nameBufs;
-    private final EXRAttribute.Buffer customAttributes;
-    private final List<ByteBuffer> customAttributeBuffers;
+    private EXRHeader header;
+    private EXRImage image;
+    private EXRChannelInfo.Buffer channelInfo;
+    private IntBuffer pixelTypes;
+    private IntBuffer requestedTypes;
+    private PointerBuffer imagePtrs;
+    private final List<ByteBuffer> nameBufs = new ArrayList<>(NUM_CHANNELS);
+    private EXRAttribute.Buffer customAttributes;
+    private final List<ByteBuffer> customAttributeBuffers = new ArrayList<>();
 
     public MultiLayerExrWriter(Path outputDir, int width, int height, boolean linearizeDepth,
-                               boolean sceneLinearHdr, boolean sLog3Encoding, boolean acesCctEncoding,
-                               ExrCompression compression) throws IOException {
+                               ExrColorEncoding encoding, boolean transparent, ExrCompression compression) throws IOException {
         this.outputDir = outputDir;
         this.width = width;
         this.height = height;
         this.linearizeDepth = linearizeDepth;
-        this.sceneLinearHdr = sceneLinearHdr;
-        this.sLog3Encoding = sLog3Encoding;
-        this.acesCctEncoding = acesCctEncoding;
+        this.encoding = encoding;
+        // Associated alpha has no meaning once color is log encoded.
+        this.transparent = transparent && !encoding.isLog();
         this.compressionType = switch (compression == null ? ExrCompression.ZIP : compression) {
             case NONE -> TinyEXR.TINYEXR_COMPRESSIONTYPE_NONE;
             case ZIPS -> TinyEXR.TINYEXR_COMPRESSIONTYPE_ZIPS;
@@ -107,8 +106,15 @@ public class MultiLayerExrWriter implements AutoCloseable {
         this.frameCount = 0;
         Files.createDirectories(outputDir);
 
-        int pixelCount = width * height;
+        try {
+            allocate(Math.multiplyExact(width, height));
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
+        }
+    }
 
+    private void allocate(int pixelCount) {
         // --- Pre-allocate pixel buffers (5 × width × height × 4 bytes) ---
         this.rBuf = MemoryUtil.memAllocFloat(pixelCount);
         this.gBuf = MemoryUtil.memAllocFloat(pixelCount);
@@ -123,8 +129,6 @@ public class MultiLayerExrWriter implements AutoCloseable {
         this.pixelTypes = MemoryUtil.memAllocInt(NUM_CHANNELS);
         this.requestedTypes = MemoryUtil.memAllocInt(NUM_CHANNELS);
         this.imagePtrs = MemoryUtil.memAllocPointer(NUM_CHANNELS);
-        this.nameBufs = new ArrayList<>(NUM_CHANNELS);
-        this.customAttributeBuffers = new ArrayList<>();
 
         // --- Pre-configure immutable channel metadata ---
         for (int i = 0; i < NUM_CHANNELS; i++) {
@@ -135,8 +139,6 @@ public class MultiLayerExrWriter implements AutoCloseable {
             // RGBA → HALF output; Depth → FLOAT output (ReplayMod pattern)
             requestedTypes.put(i, (i < 4) ? TinyEXR.TINYEXR_PIXELTYPE_HALF : TinyEXR.TINYEXR_PIXELTYPE_FLOAT);
         }
-        pixelTypes.flip();
-        requestedTypes.flip();
 
         // --- Pre-set image pointer table (native addresses are stable) ---
         // Channel order: A, B, G, R, Z
@@ -145,43 +147,28 @@ public class MultiLayerExrWriter implements AutoCloseable {
         imagePtrs.put(2, MemoryUtil.memAddress(gBuf));
         imagePtrs.put(3, MemoryUtil.memAddress(rBuf));
         imagePtrs.put(4, MemoryUtil.memAddress(zBuf));
-        imagePtrs.flip();
 
-        if (sceneLinearHdr) {
+        if (encoding != ExrColorEncoding.SDR) {
             customAttributes = EXRAttribute.calloc(1);
             ByteBuffer attributeName = MemoryUtil.memUTF8("chromaticities");
+            customAttributeBuffers.add(attributeName);
             ByteBuffer attributeType = MemoryUtil.memUTF8("chromaticities");
+            customAttributeBuffers.add(attributeType);
             ByteBuffer chromaticities = MemoryUtil.memAlloc(8 * Float.BYTES)
                     .order(ByteOrder.LITTLE_ENDIAN);
-            float whiteX = 0.3127f;
-            float whiteY = 0.3290f;
-            if (sLog3Encoding) {
-                // BT.2020/UHD primaries and D65 white, in OpenEXR
-                // chromaticities order (red, green, blue, white xy pairs).
-                chromaticities.putFloat(0.7080f).putFloat(0.2920f);
-                chromaticities.putFloat(0.1700f).putFloat(0.7970f);
-                chromaticities.putFloat(0.1310f).putFloat(0.0460f);
-            } else if (acesCctEncoding) {
-                // ACES AP1 primaries (ACEScg) with the ACES white (~D60).
-                chromaticities.putFloat(0.7130f).putFloat(0.2930f);
-                chromaticities.putFloat(0.1650f).putFloat(0.8300f);
-                chromaticities.putFloat(0.1280f).putFloat(0.0440f);
-                whiteX = 0.32168f;
-                whiteY = 0.33767f;
-            } else {
-                // Rec.709/sRGB primaries and D65 white.
-                chromaticities.putFloat(0.6400f).putFloat(0.3300f);
-                chromaticities.putFloat(0.3000f).putFloat(0.6000f);
-                chromaticities.putFloat(0.1500f).putFloat(0.0600f);
-            }
-            chromaticities.putFloat(whiteX).putFloat(whiteY).flip();
+            customAttributeBuffers.add(chromaticities);
+            // Red, green, blue and white, in OpenEXR chromaticities order.
+            for (float value : switch (encoding) {
+                case S_LOG3 -> new float[]{0.708f, 0.292f, 0.170f, 0.797f, 0.131f, 0.046f, 0.3127f, 0.3290f};
+                case ACES_CCT -> new float[]{0.713f, 0.293f, 0.165f, 0.830f, 0.128f, 0.044f, 0.32168f, 0.33767f};
+                default -> new float[]{0.6400f, 0.3300f, 0.3000f, 0.6000f, 0.1500f, 0.0600f, 0.3127f, 0.3290f};
+            }) chromaticities.putFloat(value);
+            chromaticities.flip();
             customAttributes.get(0)
                     .name(attributeName)
                     .type(attributeType)
                     .value(chromaticities);
-            customAttributeBuffers.add(attributeName);
-            customAttributeBuffers.add(attributeType);
-            customAttributeBuffers.add(chromaticities);
+
         } else {
             customAttributes = null;
         }
@@ -191,60 +178,32 @@ public class MultiLayerExrWriter implements AutoCloseable {
      * Writes one multi-layer EXR frame.
      * Fills pre-allocated buffers with new data, then calls tinyexr.
      */
-    public void writeFrame(NativeImage colorImage, DepthCaptureState.DepthFrame depthFrame,
-                           int frameNumber) throws IOException {
-        fillSdrColor(colorImage);
-        fillDepth(depthFrame);
-        writeExr(frameNumber);
+    @Override public void write(ExportFrame frame) throws IOException {
+        if (frame.width() != width || frame.height() != height || frame.id() != frameCount)
+            throw new IOException("Unexpected EXR dimensions or frame number " + frame.id());
+        if (encoding == ExrColorEncoding.SDR) fillSdrColor(frame.color().pixels);
+        else fillHdrColor(frame.color().linear);
+        fillDepth(frame.depth());
+        writeExr(frameCount);
         frameCount++;
     }
 
-    /**
-     * Writes HDR color with the matching depth frame. The buffer is either a
-     * scene-linear Rec.709 RGBA16F frame (kept linear or ACEScct-encoded) or a
-     * GPU-encoded S-Log3/BT.2020 RGBA16 frame from the HDR video pipeline.
-     */
-    public void writeHdrFrame(ByteBuffer hdrColor, DepthCaptureState.DepthFrame depthFrame,
-                              int frameNumber) throws IOException {
-        if (sLog3Encoding) {
-            // Already encoded on the GPU: 16-bit UNORM S-Log3 code values.
-            fillSLog3Color(hdrColor);
-        } else {
-            fillSceneLinearHdrColor(hdrColor);
-        }
-        fillDepth(depthFrame);
-        writeExr(frameNumber);
-        frameCount++;
-    }
-
-    /**
-     * Fills the pre-allocated float buffers from NativeImage and depth buffer.
-     *
-     * Uses getPixelsRGBA() for a single bulk copy (one memcpy) instead of
-     * width*height individual JNI calls to getPixelRGBA(x,y).
-     */
-    private void fillSdrColor(NativeImage colorImage) {
+    private void fillSdrColor(int[] pixelArray) {
         float inv255 = INV_255;
         int pixelCount = width * height;
-
-        // --- Pass 1: Bulk copy pixels, then extract RGBA in pure Java ---
-        /*? if >=1.21.4 {*/
-        /*int[] pixelArray = colorImage.getPixelsABGR();
-        *//*?} else {*/
-        int[] pixelArray = colorImage.getPixelsRGBA();
-        /*?}*/
+        if (pixelArray.length != pixelCount) throw new IllegalArgumentException("Wrong SDR frame size");
         for (int i = 0; i < pixelCount; i++) {
             int pixel = pixelArray[i];
             // 0xAABBGGRR → individual float channels
-            rBuf.put(i, (pixel & 0xFF) * inv255);
-            gBuf.put(i, ((pixel >> 8) & 0xFF) * inv255);
-            bBuf.put(i, ((pixel >> 16) & 0xFF) * inv255);
-            // Force full opacity: Iris shaders may write non-0xFF alpha for compositing/HDR
-            aBuf.put(i, 1.0f);
+            int alpha = transparent ? pixel >>> 24 : 255;
+            rBuf.put(i, ExrColor.linear(pixel & 255, alpha));
+            gBuf.put(i, ExrColor.linear((pixel >>> 8) & 255, alpha));
+            bBuf.put(i, ExrColor.linear((pixel >>> 16) & 255, alpha));
+            aBuf.put(i, alpha * inv255);
         }
     }
 
-    private void fillSceneLinearHdrColor(ByteBuffer rgba16f) {
+    private void fillHdrColor(ByteBuffer rgba16f) {
         int pixelCount = width * height;
         int requiredBytes = pixelCount * 8;
         ByteBuffer data = rgba16f.duplicate().order(ByteOrder.LITTLE_ENDIAN);
@@ -253,108 +212,27 @@ public class MultiLayerExrWriter implements AutoCloseable {
             throw new IllegalArgumentException("RGBA16F frame is too small: "
                     + data.remaining() + " < " + requiredBytes);
         }
-        if (acesCctEncoding) {
-            // Input is scene-linear Rec.709; convert to AP1 and apply the
-            // ACEScct log encoding (AMPAS S-2016-001, matches OCIO). The
-            // result is declared via the AP1 chromaticities header attribute.
+        if (encoding.isLog()) {
+            LogColor log = LogColor.of(encoding);
             for (int i = 0; i < pixelCount; i++) {
                 int offset = i * 8;
-                float lr = halfToFloat(data.getShort(offset));
-                float lg = halfToFloat(data.getShort(offset + 2));
-                float lb = halfToFloat(data.getShort(offset + 4));
-                float a = halfToFloat(data.getShort(offset + 6));
-                // Matrix multiply needs the original linear values, so compute
-                // all three outputs from lr/lg/lb before overwriting them.
-                rBuf.put(i, acesCctEncode(AP1_FROM_709_00 * lr + AP1_FROM_709_01 * lg + AP1_FROM_709_02 * lb));
-                gBuf.put(i, acesCctEncode(AP1_FROM_709_10 * lr + AP1_FROM_709_11 * lg + AP1_FROM_709_12 * lb));
-                bBuf.put(i, acesCctEncode(AP1_FROM_709_20 * lr + AP1_FROM_709_21 * lg + AP1_FROM_709_22 * lb));
-                aBuf.put(i, a);
+                float r = Float.float16ToFloat(data.getShort(offset));
+                float g = Float.float16ToFloat(data.getShort(offset + 2));
+                float b = Float.float16ToFloat(data.getShort(offset + 4));
+                rBuf.put(i, log.encode(0, r, g, b));
+                gBuf.put(i, log.encode(1, r, g, b));
+                bBuf.put(i, log.encode(2, r, g, b));
+                aBuf.put(i, 1f);
             }
-        } else {
-            for (int i = 0; i < pixelCount; i++) {
-                int offset = i * 8;
-                rBuf.put(i, halfToFloat(data.getShort(offset)));
-                gBuf.put(i, halfToFloat(data.getShort(offset + 2)));
-                bBuf.put(i, halfToFloat(data.getShort(offset + 4)));
-                aBuf.put(i, halfToFloat(data.getShort(offset + 6)));
-            }
+            return;
         }
-    }
-
-    /**
-     * Ingests a GPU-encoded S-Log3/BT.2020 RGBA16 frame — the exact same
-     * 16-bit UNORM data the S-Log3 video pipeline feeds to FFmpeg. The GPU
-     * already applied sRGB decode, BT.709 → BT.2020 and the S-Log3 curve, so
-     * this is a straight UNORM16 → float conversion.
-     */
-    private void fillSLog3Color(ByteBuffer rgba16) {
-        int pixelCount = width * height;
-        int requiredBytes = pixelCount * 8;
-        ByteBuffer data = rgba16.duplicate().order(ByteOrder.LITTLE_ENDIAN);
-        data.rewind();
-        if (data.remaining() < requiredBytes) {
-            throw new IllegalArgumentException("RGBA16 S-Log3 frame is too small: "
-                    + data.remaining() + " < " + requiredBytes);
-        }
-        float inv65535 = 1.0f / 65535.0f;
         for (int i = 0; i < pixelCount; i++) {
             int offset = i * 8;
-            rBuf.put(i, (data.getShort(offset) & 0xFFFF) * inv65535);
-            gBuf.put(i, (data.getShort(offset + 2) & 0xFFFF) * inv65535);
-            bBuf.put(i, (data.getShort(offset + 4) & 0xFFFF) * inv65535);
-            aBuf.put(i, (data.getShort(offset + 6) & 0xFFFF) * inv65535);
+            rBuf.put(i, Float.float16ToFloat(data.getShort(offset)));
+            gBuf.put(i, Float.float16ToFloat(data.getShort(offset + 2)));
+            bBuf.put(i, Float.float16ToFloat(data.getShort(offset + 4)));
+            aBuf.put(i, transparent ? Math.clamp(Float.float16ToFloat(data.getShort(offset + 6)), 0f, 1f) : 1f);
         }
-    }
-
-    // === ACEScct encoding (AMPAS S-2016-001; constants match OCIO exactly) ===
-    // Rec.709 → AP1 (ACEScg) gamut matrix, computed with the ACES-standard
-    // Bradford CAT from D65 to the ACES white (Lib.Academy.ColorSpaces.ctl).
-    private static final float AP1_FROM_709_00 = 0.6003059002f;
-    private static final float AP1_FROM_709_01 = 0.3332993445f;
-    private static final float AP1_FROM_709_02 = 0.0663947552f;
-    private static final float AP1_FROM_709_10 = 0.0727535602f;
-    private static final float AP1_FROM_709_11 = 0.9200579845f;
-    private static final float AP1_FROM_709_12 = 0.0071884553f;
-    private static final float AP1_FROM_709_20 = 0.0250321333f;
-    private static final float AP1_FROM_709_21 = 0.1093703672f;
-    private static final float AP1_FROM_709_22 = 0.8655974994f;
-    /** Log segment: ACEScct = (log2(x) + 9.72) / 17.52 for x ≥ 2^-7. */
-    private static final float ACES_CCT_LOG_K = 17.52f;
-    private static final float ACES_CCT_LOG_B = 9.72f;
-    private static final float ACES_CCT_BREAK = 0.0078125f;
-    private static final float INV_LOG2 = 1.4426950408889634f;
-    /**
-     * Linear toe below the break (C0/C1-continuous with the log segment):
-     * ACEScct = 10.5402377416545 * x + 0.0729055341958354.
-     */
-    private static final float ACES_CCT_TOE_SLOPE = 10.5402377416545f;
-    private static final float ACES_CCT_TOE_OFFSET = 0.0729055341958354f;
-
-    private static float acesCctEncode(float lin) {
-        if (lin >= ACES_CCT_BREAK) {
-            return ((float) Math.log(lin) * INV_LOG2 + ACES_CCT_LOG_B) / ACES_CCT_LOG_K;
-        }
-        return lin * ACES_CCT_TOE_SLOPE + ACES_CCT_TOE_OFFSET;
-    }
-
-    private static float halfToFloat(short half) {
-        int bits = half & 0xffff;
-        int sign = (bits & 0x8000) << 16;
-        int exponent = (bits >>> 10) & 0x1f;
-        int mantissa = bits & 0x03ff;
-        if (exponent == 0) {
-            if (mantissa == 0) return Float.intBitsToFloat(sign);
-            while ((mantissa & 0x0400) == 0) {
-                mantissa <<= 1;
-                exponent--;
-            }
-            exponent++;
-            mantissa &= ~0x0400;
-        } else if (exponent == 31) {
-            return Float.intBitsToFloat(sign | 0x7f800000 | (mantissa << 13));
-        }
-        int floatExponent = exponent + (127 - 15);
-        return Float.intBitsToFloat(sign | (floatExponent << 23) | (mantissa << 13));
     }
 
     private void fillDepth(DepthCaptureState.DepthFrame depthFrame) {
@@ -363,40 +241,15 @@ public class MultiLayerExrWriter implements AutoCloseable {
         }
         FloatBuffer depthBuffer = depthFrame.data;
 
-        // --- Pass 2: Fill depth (Y-flipped from GL bottom-up) ---
-        if (linearizeDepth && depthFrame.encoding != DepthCaptureState.Encoding.LINEAR_WORLD_METERS) {
-            float znear = depthFrame.zNear;
-            float zfar = depthFrame.zFar;
-            float twoZnZf = 2.0f * znear * zfar;
-            float zfMinusZn = zfar - znear;
-            float zfPlusZn = zfar + znear;
-
-            for (int y = 0; y < height; y++) {
-                int dstIdx = y * width;
-                int srcY = height - 1 - y;
-                for (int x = 0; x < width; x++, dstIdx++) {
-                    float depth = depthBuffer.get(srcY * width + x);
-                    if (depthFrame.encoding == DepthCaptureState.Encoding.REVERSED_NDC) {
-                        depth = 1.0f - depth;
-                    }
-                    depth = twoZnZf / (zfPlusZn - (2.0f * depth - 1.0f) * zfMinusZn);
-                    zBuf.put(dstIdx, depth);
-                }
-            }
-        } else {
-            for (int y = 0; y < height; y++) {
-                int dstIdx = y * width;
-                int srcY = height - 1 - y;
-                for (int x = 0; x < width; x++, dstIdx++) {
-                    float depth = depthBuffer.get(srcY * width + x);
-                    if (depthFrame.encoding == DepthCaptureState.Encoding.REVERSED_NDC) {
-                        depth = 1.0f - depth;
-                    }
-                    zBuf.put(dstIdx, depth);
-                }
+        if (depthBuffer.remaining() != width * height)
+            throw new IllegalArgumentException("Wrong depth frame size");
+        for (int y = 0; y < height; y++) {
+            int source = (height - 1 - y) * width;
+            for (int x = 0; x < width; x++) {
+                zBuf.put(y * width + x, depthFrame.projection.convert(
+                        depthBuffer.get(source + x), depthFrame.encoding, linearizeDepth));
             }
         }
-
     }
 
     /**
@@ -404,7 +257,7 @@ public class MultiLayerExrWriter implements AutoCloseable {
      * Reconfigures header/image each call (Init zeros fields; we re-apply).
      */
     private void writeExr(int frameNumber) throws IOException {
-        Path filePath = outputDir.resolve(String.format("%04d.exr", frameNumber));
+        Path filePath = outputDir.resolve(String.format(java.util.Locale.ROOT, "%04d.exr", frameNumber));
 
         // Reset header/image to zero (InitEXR does memset), then re-apply config
         TinyEXR.InitEXRHeader(header);
@@ -414,7 +267,7 @@ public class MultiLayerExrWriter implements AutoCloseable {
         header.num_channels(NUM_CHANNELS);
         header.pixel_types(pixelTypes);
         header.requested_pixel_types(requestedTypes);
-        if (sceneLinearHdr) {
+        if (encoding != ExrColorEncoding.SDR) {
             header.num_custom_attributes(1);
             header.custom_attributes(customAttributes);
         }
@@ -426,23 +279,30 @@ public class MultiLayerExrWriter implements AutoCloseable {
         imagePtrs.rewind();
         image.images(imagePtrs);
 
-        ByteBuffer pathBuf = MemoryUtil.memUTF8(filePath.toAbsolutePath().toString());
-        PointerBuffer err = MemoryUtil.memAllocPointer(1);
-        try {
+        Path temporary = Files.createTempFile(outputDir, ".frame-", ".tmp");
+        try (var stack = MemoryStack.stackPush()) {
+            ByteBuffer pathBuf = stack.UTF8(temporary.toAbsolutePath().toString());
+            PointerBuffer err = stack.callocPointer(1);
             long tinyExrStarted = System.nanoTime();
             int result = TinyEXR.SaveEXRImageToFile(image, header, pathBuf, err);
             long tinyExrNanos = System.nanoTime() - tinyExrStarted;
             if (result != 0) {
                 long errAddr = err.get(0);
                 String error = errAddr != 0 ? MemoryUtil.memUTF8(errAddr) : "unknown error";
+                if (errAddr != 0) TinyEXR.nFreeEXRErrorMessage(errAddr);
                 throw new IOException("tinyexr SaveEXRImageToFile failed: " + error + " (code " + result + ")");
+            }
+            try {
+                Files.move(temporary, filePath, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                Files.move(temporary, filePath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
             long fileSize = Files.exists(filePath) ? Files.size(filePath) : -1L;
             ExportPerformanceTrace.tinyExr(frameNumber, tinyExrNanos, fileSize,
                     compressionType, filePath.toString());
         } finally {
-            MemoryUtil.memFree(err);
-            MemoryUtil.memFree(pathBuf);
+            Files.deleteIfExists(temporary);
         }
     }
 
@@ -465,8 +325,8 @@ public class MultiLayerExrWriter implements AutoCloseable {
         for (ByteBuffer b : nameBufs) MemoryUtil.memFree(b);
         for (ByteBuffer b : customAttributeBuffers) MemoryUtil.memFree(b);
         if (customAttributes != null) customAttributes.free();
-        channelInfo.free();
-        image.free();
-        header.free();
+        if (channelInfo != null) channelInfo.free();
+        if (image != null) image.free();
+        if (header != null) header.free();
     }
 }

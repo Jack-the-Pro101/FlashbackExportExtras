@@ -8,9 +8,12 @@ stonecutter parameters {
     swaps["mod_version"] = "\"${node.project.property("mod.version")}\";"
     swaps["minecraft"] = "\"${node.metadata.version}\";"
     constants["release"] = true
-    constants["hdr"] = node.metadata.version !in setOf("1.21.4", "1.21.5", "1.21.6", "1.21.7", "1.21.8")
-    constants["legacy_hdr"] = node.metadata.version !in setOf("1.21.4", "1.21.5", "1.21.6", "1.21.7", "1.21.8")
-            && node.metadata.version !in setOf("26.1.2", "26.2")
+    val hdr = node.project.findProperty("deps.hdr_mod")?.toString()?.isNotBlank() == true
+    constants["hdr"] = hdr
+    constants["legacy_hdr"] = hdr && current.parsed < "26.1"
+    constants["renderpearl"] = current.parsed >= "26.3"
+    constants["sdl"] = current.parsed >= "26.3"
+    constants["pass_layout"] = current.parsed >= "26.4"
     constants["mc_26_1_2"] = node.metadata.version == "26.1.2"
     dependencies["fapi"] = node.project.property("deps.fabric_api") as String
 

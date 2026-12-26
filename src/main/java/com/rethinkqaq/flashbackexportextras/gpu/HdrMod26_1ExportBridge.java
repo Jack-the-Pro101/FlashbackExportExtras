@@ -31,6 +31,7 @@ import com.mojang.blaze3d.systems.CommandEncoder;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.rethinkqaq.flashbackexportextras.FlashbackExportExtras;
 import com.rethinkqaq.flashbackexportextras.exporting.HdrVideoCaptureState;
+import com.rethinkqaq.flashbackexportextras.exporting.LogColor;
 import com.rethinkqaq.flashbackexportextras.exporting.SceneLinearHdrCaptureState;
 import org.lwjgl.system.MemoryUtil;
 import xyz.rrtt217.HDRMod.core.ColorTransformRenderer;
@@ -61,7 +62,10 @@ final class HdrMod26_1ExportBridge {
     private int height;
 
     void captureHdr(RenderTarget target, int captureWidth, int captureHeight,
-                    float peakBrightness, long frameId, Enums.TransferFunction transferFunction) {
+                    float paperWhite, float peakBrightness, long frameId, int transferFunction) {
+        // This HDR Mod release has no S-Log3 curve. Never write PQ under that label.
+        if (transferFunction != GpuExportBackend.TRANSFER_PQ)
+            throw new UnsupportedOperationException("S-Log3 video is unavailable on Minecraft 26.1");
         RenderSystem.assertOnRenderThread();
         ensureSize(captureWidth, captureHeight);
         if (hdr10Renderer == null) {
@@ -73,37 +77,12 @@ final class HdrMod26_1ExportBridge {
             ((HdrModColorTransformAccess) hdr10Renderer)
                     .flashbackexportextras$configureOutput(GL_RGB16, GL_UNSIGNED_SHORT);
         }
-        hdr10Renderer.updateColorTransformUniforms(peakBrightness, 0.0f,
-                Enums.Primaries.BT2020, transferFunction);
+        hdr10Renderer.updateColorTransformUniforms(paperWhite, 0.0f,
+                Enums.Primaries.BT2020, Enums.TransferFunction.ST2084_PQ);
         hdr10Renderer.render();
+        hdr10.limit = LogColor.pq16(peakBrightness);
         hdr10.issue(hdr10Renderer.getDstTexture(), captureWidth, captureHeight,
                 frameId, GL_UNSIGNED_SHORT);
-    }
-
-    // Backwards compatibility - defaults to PQ (HDR10)
-    void captureHdr(RenderTarget target, int captureWidth, int captureHeight,
-                    float peakBrightness, long frameId) {
-        captureHdr(target, captureWidth, captureHeight, peakBrightness, frameId, 11);
-    }
-
-    // Overload that accepts transfer function as int (11 = PQ, 12 = S-Log3)
-    void captureHdr(RenderTarget target, int captureWidth, int captureHeight,
-                    float peakBrightness, long frameId, int transferFunction) {
-        Enums.TransferFunction tf;
-        if (transferFunction == 12) {
-            // Try to use S-Log3 if available in HDR Mod
-            try {
-                tf = Enums.TransferFunction.valueOf("SLOG3");
-            } catch (IllegalArgumentException e) {
-                // SLOG3 not available in this HDR Mod version, fall back to PQ
-                com.rethinkqaq.flashbackexportextras.FlashbackExportExtras.LOGGER.warn(
-                        "S-Log3 not available in HDR Mod, falling back to PQ (HDR10)");
-                tf = Enums.TransferFunction.ST2084_PQ;
-            }
-        } else {
-            tf = Enums.TransferFunction.ST2084_PQ;
-        }
-        captureHdr(target, captureWidth, captureHeight, peakBrightness, frameId, tf);
     }
 
     void captureSceneLinear(RenderTarget target, int captureWidth, int captureHeight, long frameId) {
@@ -166,6 +145,8 @@ final class HdrMod26_1ExportBridge {
         private final GpuBuffer[] buffers = new GpuBuffer[BUFFER_COUNT];
         private final GpuFence[] fences = new GpuFence[BUFFER_COUNT];
         private final long[] frameIds = new long[BUFFER_COUNT];
+        // Highest 16-bit code to keep. HDR Mod's transform has no peak of its own.
+        private int limit = 0xffff;
         private int writeIndex;
         private int width;
         private int height;
@@ -243,6 +224,14 @@ final class HdrMod26_1ExportBridge {
             }
         }
 
+        // The unused fourth channel may be clamped as well.
+        private static void clamp(ByteBuffer pixels, int limit) {
+            var values = pixels.duplicate().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+            for (int i = 0; i < values.limit(); i++) {
+                if (Short.toUnsignedInt(values.get(i)) > limit) values.put(i, (short) limit);
+            }
+        }
+
         private boolean collect(int index, long timeoutNanos) {
             GpuFence fence = fences[index];
             if (fence == null) return true;
@@ -270,6 +259,7 @@ final class HdrMod26_1ExportBridge {
                     result.put(row);
                 }
                 result.rewind();
+                if (limit < 0xffff) clamp(result, limit);
                 frameConsumer.accept(frameIds[index], result);
                 result = null;
             } catch (RuntimeException e) {
