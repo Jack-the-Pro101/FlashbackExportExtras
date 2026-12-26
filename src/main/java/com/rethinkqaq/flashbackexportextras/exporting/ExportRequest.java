@@ -21,6 +21,7 @@
  */
 package com.rethinkqaq.flashbackexportextras.exporting;
 
+import com.rethinkqaq.flashbackexportextras.FlashbackExportExtrasConfig;
 import com.rethinkqaq.flashbackexportextras.FlashbackExportExtrasConfig.*;
 import java.nio.file.Path;
 import java.io.IOException;
@@ -35,9 +36,12 @@ public record ExportRequest(Path output, int width, int height, double fps, int 
                           boolean linearDepth, ExrColorEncoding color, boolean transparent,
                           int peakNits, int paperWhiteNits, int bits,
                           Map<HdrEncoding.Family, RateControl> rates, String preset, boolean camera,
-                          CameraPathExporter.Format format, boolean relative, int exrMaxThreads) {
+                          CameraPathExporter.Format format, boolean relative, int exrMaxThreads,
+                          int exrMemoryPercent) {
         public Options {
             exrMaxThreads = Math.clamp(exrMaxThreads, 0, 8);
+            exrMemoryPercent = Math.clamp(exrMemoryPercent, FlashbackExportExtrasConfig.MIN_EXR_MEMORY_PERCENT,
+                    FlashbackExportExtrasConfig.MAX_EXR_MEMORY_PERCENT);
         }
 
         public Options(ExportMode mode, String name, ExrCompression compression,
@@ -46,7 +50,8 @@ public record ExportRequest(Path output, int width, int height, double fps, int 
                        Map<HdrEncoding.Family, RateControl> rates, String preset, boolean camera,
                        CameraPathExporter.Format format, boolean relative) {
             this(mode, name, compression, linearDepth, color, transparent, peakNits, paperWhiteNits, bits,
-                    rates, preset, camera, format, relative, 0);
+                    rates, preset, camera, format, relative, 0,
+                    FlashbackExportExtrasConfig.DEFAULT_EXR_MEMORY_PERCENT);
         }
 
         /** Every HDR EXR encoding starts from the scene-linear capture. */
@@ -57,7 +62,7 @@ public record ExportRequest(Path output, int width, int height, double fps, int 
             if (hdrAvailable || (!mode.isHdrVideo() && !sceneLinear())) return this;
             return new Options(mode.isHdrVideo() ? ExportMode.VIDEO : mode, name, compression, linearDepth,
                     ExrColorEncoding.SDR, transparent, peakNits, paperWhiteNits, bits, rates, preset, camera,
-                    format, relative, exrMaxThreads);
+                    format, relative, exrMaxThreads, exrMemoryPercent);
         }
     }
 

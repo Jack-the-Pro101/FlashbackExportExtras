@@ -25,7 +25,7 @@ Choose **Multilayer OpenEXR** and a parent folder. A sequence named `home` write
 - **Transparent background** defaults to off (alpha 1). Hide the replay sky to enable it. The exporter treats framebuffer RGB as associated with alpha. It converts SDR from sRGB to linear light, leaving coverage linear. Scene-linear HDR bypasses the SDR conversion. Shader packs can overwrite alpha. A single Z value cannot describe every surface behind glass.
 - **Linear depth** gives axial camera depth in blocks. Disable it for normalized depth (near 0, far 1). In Blender use the multilayer image outputs for Combined, Alpha and Depth.
 - EXR frames are encoded in parallel and published in order. Each job selects up to eight workers based on resolution, available processors and available memory. Uncompressed output uses at most two workers.
-- The CPU frame budget is 256 MiB for up to ten frames. Encoder workspaces have a separate estimated budget of 25% of available memory after the frame allowance, capped at 1 GiB (512 MiB if unavailable). A single frame and worker may exceed these budgets at high resolutions. GPU resources are separate.
+- The CPU frame budget is 256 MiB for up to ten frames. Encoder workspaces have a separate estimated budget, set by **Encoding memory** in the export window: 50% of the available memory after the frame allowance by default (512 MiB if the available memory is unknown). The window shows how many threads that gives. A single frame and worker may exceed these budgets at high resolutions. GPU resources are separate.
 - In `config/flashbackexportextras.json`, `"exrMaxThreads": 0` enables automatic selection. Set it to `1` for single-threaded encoding or `2`–`8` to cap parallelism. Resource limits still apply.
 - EXR sequence directories are reserved when each job starts. If `home/` already exists, the next job uses `home_2/`, `home_3/`, and so on. Camera files use the final output name as a sibling, for example `home_2.glb` (or `.usda`, `.json`, `.jsx`, `.lua`). Existing camera files also receive a numeric suffix.
 
@@ -87,10 +87,12 @@ Measured at the medium preset on 1080p60 HDR10 footage of a Minecraft-like scene
 Besides its added features, this fork changes some behavior of [RethinkQAQ's original mod](https://github.com/RethinkQAQ/FlashbackExportExtras):
 
 - **EXR memory check on Linux**: memory used by the file cache counts as available, because Linux frees it on demand. The original counts only completely unused memory, so it can pick too few encoding workers or refuse an export.
+- **EXR encoding memory**: the share of memory for encoding is an export option, 50% by default. The original always uses 25%, up to 1 GiB, which often leaves only one or two encoding threads.
 - **HDR10 brightness**: SDR white is exported at 203 nits. The original places it at the peak brightness.
 - **HDR status**: HDR Mod's on/off setting is read live. The original reads it once at startup.
 - **HDR10 on Minecraft 1.21.x**: negative colors are clamped, because they could produce corrupt pixels.
 - **Export errors**: a failed EXR, HDR or camera path export shows a message instead of crashing the game.
+- **Export window**: **Start Export** and **Add to Queue** stay visible while the options scroll.
 
 ## Flashback dependency
 

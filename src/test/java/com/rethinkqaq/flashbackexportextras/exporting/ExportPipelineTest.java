@@ -69,9 +69,10 @@ class ExportPipelineTest {
     @Test void unavailableHdrFallsBackPerJobWithoutLosingPreferences() {
         for (var mode : List.of(ExportMode.EXR, ExportMode.HDR10, ExportMode.S_LOG3)) {
             var saved = new ExportRequest.Options(mode, "shot", ExrCompression.ZIP, true, ExrColorEncoding.ACES_CCT,
-                    true, 1000, 203, 10, java.util.Map.of(), "medium", true, CameraPathExporter.Format.GLB, true, 3);
+                    true, 1000, 203, 10, java.util.Map.of(), "medium", true, CameraPathExporter.Format.GLB, true, 3, 75);
             var request = saved.forRuntime(false);
             assertEquals(3, request.exrMaxThreads());
+            assertEquals(75, request.exrMemoryPercent());
             assertEquals(mode == ExportMode.EXR ? ExportMode.EXR : ExportMode.VIDEO, request.mode());
             assertFalse(request.sceneLinear());
             assertTrue(request.transparent());

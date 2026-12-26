@@ -131,7 +131,7 @@ public final class FlashbackExportBridge {
                             && !EditorStateManager.getCurrent().replayVisuals.renderSky, prefs.getHdrPeakBrightness(),
                     prefs.getHdrPaperWhite(), prefs.getVideoBitDepth(), prefs.resolveHdrRates(),
                     prefs.getHdrQualityPreset(), prefs.exportCameraPath, prefs.getCameraExportFormat(),
-                    prefs.cameraPathRelativeOrigin, prefs.exrMaxThreads)
+                    prefs.cameraPathRelativeOrigin, prefs.exrMaxThreads, prefs.getExrMemoryPercent())
                     .forRuntime(HdrExportState.isAvailable());
             var future = options.mode() == ExportMode.EXR ? exr(job, config, ticks, options) : upstream.get();
             return future.thenApply(settings -> settings == null ? null : register(settings, options));

@@ -74,10 +74,10 @@ class ParallelExrWriterTest {
     }
 
     @Test void budgetsRespectAllLimits() {
-        int[][] cases = {{1920,1080,8,10},{1440,2560,4,6},{3840,2160,2,4},{7680,4320,1,1}};
+        int[][] cases = {{1920,1080,8,10},{1440,2560,6,8},{3840,2160,4,4},{7680,4320,1,1}};
         long free = 8L << 30;
         for (int[] c : cases) {
-            var plan = ExrConcurrencyPolicy.calculate(c[0], c[1], false, ExrCompression.ZIPS, 0, 32, free);
+            var plan = ExrConcurrencyPolicy.calculate(c[0], c[1], false, ExrCompression.ZIPS, 0, 50, 32, free);
             assertEquals(c[2], plan.workers());
             assertEquals(c[3], plan.capacity());
         }
@@ -87,11 +87,31 @@ class ParallelExrWriterTest {
         assertEquals(8, plan(32, 99, free).workers());
         assertEquals(4, plan(32, 0, -1).workers());
         assertEquals(1, plan(32, 0, 200L << 20).workers());
-        assertEquals(2, ExrConcurrencyPolicy.calculate(1920,1080,true,ExrCompression.NONE,0,32,free).workers());
-        assertEquals(2, ExrConcurrencyPolicy.calculate(3840,2160,true,ExrCompression.ZIP,0,32,free).capacity());
+        assertEquals(2, ExrConcurrencyPolicy.calculate(1920,1080,true,ExrCompression.NONE,0,50,32,free).workers());
+        assertEquals(2, ExrConcurrencyPolicy.calculate(3840,2160,true,ExrCompression.ZIP,0,50,32,free).capacity());
         assertThrows(ExportFailedException.class, () -> plan(32,0, 64L << 20));
         assertThrows(ArithmeticException.class, () -> ExrConcurrencyPolicy.calculate(
-                Integer.MAX_VALUE, Integer.MAX_VALUE, true, ExrCompression.NONE, 0, 32, free));
+                Integer.MAX_VALUE, Integer.MAX_VALUE, true, ExrCompression.NONE, 0, 50, 32, free));
+    }
+
+    @Test void memoryShareSetsTheWorkerCount() {
+        // 1440p with 1513 MiB available: one worker with the original mod's fixed 25%.
+        assertEquals(1, share(25, 1513).workers());
+        assertEquals(2, share(50, 1513).workers());
+        assertEquals(5, share(90, 1513).workers());
+        assertEquals(6, share(50, 1513).workersWithoutMemoryLimit());
+        assertEquals(6, share(90, 64 << 10).workers());
+        // The writer needs room for one frame per worker, whatever the share.
+        for (int[] size : new int[][]{{1280,720},{1920,1080},{2560,1440},{3840,2160},{7680,4320}})
+            for (int percent = 10; percent <= 90; percent += 10)
+                for (long mib = 5 << 10; mib < 20 << 10; mib += 97) {
+                    var plan = ExrConcurrencyPolicy.calculate(size[0], size[1], true, ExrCompression.ZIP, 0, percent, 32, mib << 20);
+                    assertTrue(plan.workers() <= plan.capacity(), plan::toString);
+                }
+    }
+
+    private static ExrConcurrencyPolicy share(int percent, long mib) {
+        return ExrConcurrencyPolicy.calculate(2560, 1440, true, ExrCompression.ZIP, 0, percent, 12, mib << 20);
     }
 
     @Test void linuxCountsReclaimableMemory() {
@@ -106,7 +126,7 @@ class ParallelExrWriterTest {
     }
 
     private static ExrConcurrencyPolicy plan(int processors, int ceiling, long free) {
-        return ExrConcurrencyPolicy.calculate(1920,1080,false,ExrCompression.ZIP,ceiling,processors,free);
+        return ExrConcurrencyPolicy.calculate(1920,1080,false,ExrCompression.ZIP,ceiling,50,processors,free);
     }
 
     @Test void outOfOrderWorkersReleaseFramesBeforeOrderedPublication() throws Exception {

@@ -26,6 +26,8 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.rethinkqaq.flashbackexportextras.integration.ExportFailureWindow;
+import com.rethinkqaq.flashbackexportextras.integration.ExportWindowLayout;
+import com.rethinkqaq.flashbackexportextras.integration.ExrMemoryUi;
 import com.rethinkqaq.flashbackexportextras.integration.FlashbackExportBridge;
 import com.rethinkqaq.flashbackexportextras.integration.RateControlUi;
 import com.moulberry.flashback.state.EditorState;
@@ -242,6 +244,8 @@ public class MixinStartExportWindow {
             }
             /*?}*/
 
+            ExrMemoryUi.render(prefs, config.internalExport);
+
             // Skip normal renderVideoOptions (container dropdown, codecs, bitrate)
             ci.cancel();
             return;
@@ -379,6 +383,21 @@ public class MixinStartExportWindow {
         ExportFailureWindow.render();
     }
 
+    // === Only the options scroll, so the start/queue buttons are always visible ===
+
+    @Inject(method = "render", at = @At(value = "INVOKE", ordinal = 0,
+            target = "Lcom/moulberry/flashback/editor/ui/ImGuiHelper;separatorWithText(Ljava/lang/String;)V"), remap = false)
+    private static void flashbackexportextras$beginOptions(CallbackInfo ci) {
+        ExportWindowLayout.beginOptions();
+    }
+
+    /** The first call belongs to the early return that closes the window. */
+    @Inject(method = "render", at = @At(value = "INVOKE", ordinal = 1,
+            target = "Lcom/moulberry/flashback/editor/ui/ImGuiHelper;endPopupModalCloseable()V"), remap = false)
+    private static void flashbackexportextras$endFooter(CallbackInfo ci) {
+        ExportWindowLayout.endFooter();
+    }
+
     // === Camera path options: injected before the start/queue buttons ===
 
     @Inject(method = "render",
@@ -431,5 +450,6 @@ public class MixinStartExportWindow {
                 ImGui.setTooltip(I18n.get("flashbackexportextras.relative_camera_path_tooltip"));
             }
         }
+        ExportWindowLayout.endOptions();
     }
 }

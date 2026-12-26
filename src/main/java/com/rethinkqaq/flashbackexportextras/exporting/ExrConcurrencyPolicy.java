@@ -18,10 +18,18 @@ public record ExrConcurrencyPolicy(int workers, int capacity, int processors, lo
 
     public static ExrConcurrencyPolicy forJob(ExportRequest request, boolean linear) {
         return calculate(request.width(), request.height(), linear, request.options().compression(),
-                request.options().exrMaxThreads(), Runtime.getRuntime().availableProcessors(), freeMemory());
+                request.options().exrMaxThreads(), request.options().exrMemoryPercent(),
+                Runtime.getRuntime().availableProcessors(), freeMemory());
     }
 
-    private static long freeMemory() {
+    /** Workers this job could use if memory were plentiful. */
+    public int workersWithoutMemoryLimit() {
+        return limits.entrySet().stream().filter(limit -> !limit.getKey().equals("memory"))
+                .mapToInt(Map.Entry::getValue).min().orElse(workers);
+    }
+
+    /** Memory available to new work, in bytes, or -1 if unknown. */
+    public static long freeMemory() {
         try {
             if (ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.OperatingSystemMXBean os)
                 return availableMemory(os.getFreeMemorySize(), os.getTotalMemorySize());
@@ -64,8 +72,12 @@ public record ExrConcurrencyPolicy(int workers, int capacity, int processors, lo
         }
     }
 
-    static ExrConcurrencyPolicy calculate(int width, int height, boolean linear, ExrCompression compression,
-                                          int ceiling, int processors, long freeBytes) {
+    /**
+     * Changed from the original mod, which always gives the encoders 25% of the memory and at most 1 GiB.
+     * The share is an export option here. The other limits still bound the number of workers.
+     */
+    public static ExrConcurrencyPolicy calculate(int width, int height, boolean linear, ExrCompression compression,
+                                                 int ceiling, int memoryPercent, int processors, long freeBytes) {
         if (width < 1 || height < 1 || processors < 1) throw new IllegalArgumentException("Invalid EXR parameters");
         long pixels = Math.multiplyExact((long) width, height);
         // Both the depth view and the source color must be addressable as Java buffers.
@@ -73,7 +85,7 @@ public record ExrConcurrencyPolicy(int workers, int capacity, int processors, lo
         long frame = pixels * (linear ? 12 : 8);
         long worker = pixels * 60 + 4 * MIB;
         long budget = freeBytes < 0 ? 512 * MIB :
-                Math.clamp((freeBytes - FrameBufferPool.BUDGET) / 4, 0L, 1024 * MIB);
+                Math.max(0, freeBytes - FrameBufferPool.BUDGET) / 100 * memoryPercent;
         if (freeBytes >= 0 && freeBytes < frame + worker)
             throw new ExportFailedException("Insufficient physical memory for one EXR frame: need approximately "
                     + (frame + worker) + " bytes, available " + freeBytes);

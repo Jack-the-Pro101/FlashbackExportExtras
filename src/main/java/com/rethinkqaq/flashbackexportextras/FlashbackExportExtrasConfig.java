@@ -75,6 +75,13 @@ public class FlashbackExportExtrasConfig {
     /** Optional ceiling for EXR workers. Zero selects the automatic limit. */
     public int exrMaxThreads = 0;
 
+    public static final int MIN_EXR_MEMORY_PERCENT = 10;
+    public static final int MAX_EXR_MEMORY_PERCENT = 90;
+    public static final int DEFAULT_EXR_MEMORY_PERCENT = 50;
+
+    /** Share of the available memory that EXR encoding may use. More memory allows more workers. */
+    public int exrMemoryPercent = DEFAULT_EXR_MEMORY_PERCENT;
+
     /** Optional single-level subdirectory name for the EXR sequence. */
     public String exrOutputName = "";
 
@@ -143,6 +150,10 @@ public class FlashbackExportExtrasConfig {
 
     public ExrCompression getExrCompression() {
         return exrCompression == null ? ExrCompression.ZIP : exrCompression;
+    }
+
+    public int getExrMemoryPercent() {
+        return Math.clamp(exrMemoryPercent, MIN_EXR_MEMORY_PERCENT, MAX_EXR_MEMORY_PERCENT);
     }
 
     public ExrColorEncoding getExrColorEncoding() {
