@@ -26,6 +26,8 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.rethinkqaq.flashbackexportextras.exporting.CameraPathExporter;
+import com.rethinkqaq.flashbackexportextras.exporting.HdrEncoding;
+import com.rethinkqaq.flashbackexportextras.exporting.RateControl;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.IOException;
@@ -34,6 +36,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.EnumMap;
+import java.util.Map;
 
 public class FlashbackExportExtrasConfig {
 
@@ -48,6 +52,9 @@ public class FlashbackExportExtrasConfig {
             "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"
     };
 
+    /** Video bit depths offered in the export UI. */
+    public static final int[] BIT_DEPTHS = {8, 10, 12, 14, 16};
+
     public static final String DEFAULT_QUALITY_PRESET = "medium";
 
     /** Mutually exclusive export destination selected by the export UI. */
@@ -58,6 +65,9 @@ public class FlashbackExportExtrasConfig {
 
     /** EXR Combined-layer color encoding selected by the user. */
     public ExrColorEncoding exrColorEncoding = ExrColorEncoding.SDR;
+
+    /** Preserve background coverage when the replay sky is disabled. */
+    public boolean exrTransparentBackground = false;
 
     /** Lossless EXR compression preset selected by the user. */
     public ExrCompression exrCompression = ExrCompression.ZIP;
@@ -77,26 +87,35 @@ public class FlashbackExportExtrasConfig {
     /** True = offset camera path to start at origin. */
     public boolean cameraPathRelativeOrigin = true;
 
-    /** Peak brightness in nits for PQ encoding (default 1000). */
+    /** HDR10 highlights clip here, in nits. */
     public int hdrPeakBrightness = 1000;
 
-    /** Paper white brightness in nits (SDR reference level, default 203). Reserved for future use. */
+    /** Brightness of SDR white in HDR10 video, in nits. 203 is the ITU-R BT.2408 reference. */
     public int hdrPaperWhiteNits = 203;
+
+    /** Bits per channel for video: 8 is Flashback's own exporter, HDR needs 10 or more. */
+    public int videoBitDepth = 8;
 
     /** FFmpeg quality preset for HDR video export (x264/x265-style names). */
     public String hdrQualityPreset = DEFAULT_QUALITY_PRESET;
 
-    /** Constant-quality (CRF/CQ) value for HDR encoders that support it (lower = better). */
-    public int hdrCrf = 18;
+    /** Rate control for HDR video. Encoders count quality differently, so each keeps its own. */
+    public Map<HdrEncoding.Family, RateControl.Settings> hdrRates = new EnumMap<>(HdrEncoding.Family.class);
 
-    /** True = record export audio in stereo, preserving spatial directionality. */
-    public boolean forceStereoAudio = true;
+    /**
+     * True until stereo audio was switched on once. Flashback defaults to mono, which
+     * loses all positional sound. Afterwards Flashback's own checkbox decides.
+     */
+    public boolean applyStereoDefault = true;
 
     public enum ExportMode {
         VIDEO,
         EXR,
         HDR10,
-        S_LOG3
+        S_LOG3;
+
+        /** Encoded by the external FFmpeg from this mod's own HDR capture. */
+        public boolean isHdrVideo() { return this == HDR10 || this == S_LOG3; }
     }
 
     /** Color encoding of the EXR Combined layer. */
@@ -108,7 +127,9 @@ public class FlashbackExportExtrasConfig {
         /** S-Log3 transfer with BT.2020 primaries (matches S-Log3 video export). */
         S_LOG3,
         /** ACEScct log grading encoding with ACES AP1 primaries (AMPAS S-2016-001). */
-        ACES_CCT
+        ACES_CCT;
+
+        public boolean isLog() { return this == S_LOG3 || this == ACES_CCT; }
     }
 
     public enum ExrCompression {
@@ -129,6 +150,11 @@ public class FlashbackExportExtrasConfig {
         return cameraExportFormat == null ? CameraPathExporter.Format.GLB : cameraExportFormat;
     }
 
+    public int getVideoBitDepth() {
+        for (int bits : BIT_DEPTHS) if (bits == videoBitDepth) return bits;
+        return getExportMode().isHdrVideo() ? 10 : 8;
+    }
+
     /** Returns a validated HDR quality preset name (see {@link #HDR_QUALITY_PRESETS}). */
     public String getHdrQualityPreset() {
         if (hdrQualityPreset != null) {
@@ -139,6 +165,31 @@ public class FlashbackExportExtrasConfig {
         }
         return DEFAULT_QUALITY_PRESET;
     }
+
+    public RateControl.Settings hdrRate(HdrEncoding.Family family) {
+        if (hdrRates == null) hdrRates = new EnumMap<>(HdrEncoding.Family.class);
+        // An edited file can hold an explicit null, which computeIfAbsent replaces.
+        return hdrRates.computeIfAbsent(family, unused -> new RateControl.Settings());
+    }
+
+    /** Frozen rate control of every encoder, so a queued job ignores later changes. */
+    public Map<HdrEncoding.Family, RateControl> resolveHdrRates() {
+        var rates = new EnumMap<HdrEncoding.Family, RateControl>(HdrEncoding.Family.class);
+        for (var family : HdrEncoding.Family.values()) rates.put(family, hdrRate(family).resolve(family));
+        return rates;
+    }
+
+    /** One shared value used to serve every encoder. NVENC AV1 multiplied it by four. */
+    private void migrateCrf(int crf) {
+        for (var family : HdrEncoding.Family.values()) {
+            if (family.usesCrf() || family == HdrEncoding.Family.NVENC_HEVC) hdrRate(family).constantQuality = crf;
+            if (family == HdrEncoding.Family.NVENC_AV1) hdrRate(family).constantQuality = crf * 4;
+        }
+    }
+
+    public int getHdrPeakBrightness() { return Math.clamp(hdrPeakBrightness, 500, 4000); }
+
+    public int getHdrPaperWhite() { return Math.clamp(hdrPaperWhiteNits, 80, 480); }
 
     public ExportMode getExportMode() {
         return exportMode == null ? ExportMode.VIDEO : exportMode;
@@ -175,6 +226,19 @@ public class FlashbackExportExtrasConfig {
                 if (!object.has("exrColorEncoding") && object.has("exrSceneLinearHdr")
                         && object.get("exrSceneLinearHdr").getAsBoolean()) {
                     INSTANCE.exrColorEncoding = ExrColorEncoding.SCENE_LINEAR;
+                }
+                // Keep a quality the user chose. The old default of 18 becomes each encoder's own default.
+                if (!object.has("hdrRates") && object.has("hdrCrf") && object.get("hdrCrf").getAsInt() != 18) {
+                    INSTANCE.migrateCrf(object.get("hdrCrf").getAsInt());
+                }
+                // HDR video was always 10-bit before the depth became selectable.
+                if (!object.has("videoBitDepth") && INSTANCE.getExportMode().isHdrVideo()) {
+                    INSTANCE.videoBitDepth = 10;
+                }
+                // The old option forced stereo on every frame. Respect an explicit opt-out.
+                if (!object.has("applyStereoDefault") && object.has("forceStereoAudio")
+                        && !object.get("forceStereoAudio").getAsBoolean()) {
+                    INSTANCE.applyStereoDefault = false;
                 }
                 // Older configs did not distinguish an automatic timestamp
                 // from a name entered by the user. Recover the old automatic

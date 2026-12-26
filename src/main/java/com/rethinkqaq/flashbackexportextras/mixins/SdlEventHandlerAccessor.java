@@ -21,24 +21,15 @@
  */
 package com.rethinkqaq.flashbackexportextras.mixins;
 
-import com.rethinkqaq.flashbackexportextras.FlashbackExportExtras;
-import com.rethinkqaq.flashbackexportextras.exporting.HdrExportState;
-import me.fallenbreath.conditionalmixin.api.annotation.Condition;
-import me.fallenbreath.conditionalmixin.api.annotation.Restriction;
+//? if sdl {
+/*import com.mojang.blaze3d.platform.SDLEventHandler;
+import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.gen.Accessor;
 
-@Restriction(require = @Condition("hdr_mod"))
-@Mixin(targets = "xyz.rrtt217.HDRMod.config.HDRModConfig")
-public class MixinHDRModConfig {
-    @Shadow public boolean enableHDR;
-    @Inject(method = "<init>", at = @At("RETURN"))
-    private void flashbackexportextras$readConfig(CallbackInfo ci) {
-        HdrExportState.setHdrModLoaded(true);
-        HdrExportState.setHdrModEnabled(enableHDR);
-        FlashbackExportExtras.LOGGER.info("HDR Mod enabled: {}", enableHDR);
-    }
+@Mixin(Minecraft.class)
+public interface SdlEventHandlerAccessor {
+    @Accessor("sdlEventHandler")
+    SDLEventHandler flashbackexportextras$events();
 }
+*///?}

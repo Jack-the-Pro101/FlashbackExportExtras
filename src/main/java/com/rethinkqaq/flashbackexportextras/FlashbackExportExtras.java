@@ -35,6 +35,11 @@ public class FlashbackExportExtras implements ModInitializer, ClientModInitializ
     @Override public void onInitializeClient() {
         LOGGER.info("Flashback Export Extras client initializing...");
         FlashbackExportExtrasConfig.load();
-        LOGGER.info("HDR integration is provided by the optional HDR Mixin");
+        //? if hdr {
+        if (net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("hdr_mod")) {
+            com.rethinkqaq.flashbackexportextras.exporting.HdrExportState.connect(
+                    com.rethinkqaq.flashbackexportextras.integration.HdrModSettings::hdrEnabled);
+        }
+        //?}
     }
 }

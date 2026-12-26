@@ -6,19 +6,18 @@
   "compatibilityLevel": "${java}",
   "client": [
     "MixinGameRenderer",
-    "DirectStateAccessInvoker",
     "MixinGlCommandEncoderDepthCopy",
     "MixinIrisRenderingPipeline",
     "MixinIrisGlDevicePipelineBypass",
-    "AsyncFileDialogsAccessor",
+    "${dialogAccessor}",
     "MixinMinecraftShutdown",
     "MixinStartExportWindow",
     "MixinFOVKeyframe"
   ],
   "mixins": [
     "MixinExportJob",
+    "MixinSaveableFramebuffer",
     "ExportJobTempFileInfoAccess",
-    "MixinHDRModConfig",
     "MixinHdrModColorTransformRenderer"
   ],
   "injectors": {

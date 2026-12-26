@@ -21,16 +21,26 @@
  */
 package com.rethinkqaq.flashbackexportextras.gpu;
 
+import com.rethinkqaq.flashbackexportextras.exporting.ProjectionData;
+
 import com.mojang.blaze3d.pipeline.RenderTarget;
 
 /** Backend boundary for GPU work performed during Flashback export. */
 public interface GpuExportBackend extends AutoCloseable {
+    /** ST.2084 PQ, for HDR10. */
+    int TRANSFER_PQ = 11;
+    /** Sony S-Log3. */
+    int TRANSFER_S_LOG3 = 12;
+
     boolean supportsHdr();
 
     default boolean supportsSceneLinearHdr() { return false; }
 
+    /** S-Log3 video capture. S-Log3 EXR only needs {@link #supportsSceneLinearHdr()}. */
+    default boolean supportsSLog3() { return supportsHdr(); }
+
     /** Captures the numbered frame before the game clears the main depth attachment. */
-    void captureDepth(RenderTarget target, int width, int height, float depthFar, long frameId);
+    void captureDepth(RenderTarget target, int width, int height, ProjectionData projection, long frameId);
 
     /**
      * Queues a depth capture on the encoder which is about to clear the source
@@ -39,21 +49,18 @@ public interface GpuExportBackend extends AutoCloseable {
      * uniform clear value. Older backends intentionally ignore the encoder.
      */
     default void captureDepthBeforeClear(Object clearEncoder, RenderTarget target, int width, int height,
-                                         float depthFar, long frameId) {
-        captureDepth(target, width, height, depthFar, frameId);
+                                         ProjectionData projection, long frameId) {
+        captureDepth(target, width, height, projection, frameId);
     }
 
-    /** Queues an RGBA16 BT.2020/PQ capture for the matching export frame. */
+    /**
+     * Queues an RGBA16 BT.2020 capture for the matching export frame.
+     * @param paperWhite     nits for SDR white. S-Log3 is scene-referred and ignores both levels
+     * @param peakBrightness nits where {@link #TRANSFER_PQ} highlights clip
+     */
     default void captureHdr(RenderTarget target, int width, int height,
-                            float peakBrightness, long frameId) {
-        captureHdr(target, width, height, peakBrightness, frameId, 11);
-    }
-
-    /** Queues an HDR capture with the specified transfer function.
-     * @param transferFunction 11 = PQ (HDR10/ST.2084), 12 = S-Log3 */
-    default void captureHdr(RenderTarget target, int width, int height,
-                            float peakBrightness, long frameId, int transferFunction) {
-        captureHdr(target, width, height, peakBrightness, frameId);
+                            float paperWhite, float peakBrightness, long frameId, int transferFunction) {
+        throw new UnsupportedOperationException("HDR capture is unavailable");
     }
 
     /** Queues an RGBA16F scene-linear Rec.709 capture for the matching export frame. */

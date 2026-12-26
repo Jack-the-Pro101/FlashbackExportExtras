@@ -21,7 +21,9 @@
  */
 package com.rethinkqaq.flashbackexportextras.gpu;
 
-//? if >=26.1 {
+import com.rethinkqaq.flashbackexportextras.exporting.ProjectionData;
+
+//? if >=26.1 && <26.3 {
 
 /*
 
@@ -62,8 +64,7 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
     private final GpuBuffer[] depthBuffers = new GpuBuffer[BUFFER_COUNT];
     private final GpuFence[] depthFences = new GpuFence[BUFFER_COUNT];
     private final long[] depthFrameIds = new long[BUFFER_COUNT];
-    private final float[] depthNear = new float[BUFFER_COUNT];
-    private final float[] depthFarValues = new float[BUFFER_COUNT];
+    private final ProjectionData[] projections = new ProjectionData[BUFFER_COUNT];
     private final DepthCaptureState.Encoding[] depthEncodings = new DepthCaptureState.Encoding[BUFFER_COUNT];
     private final String[] depthSources = new String[BUFFER_COUNT];
     //? if <26.2 {
@@ -102,7 +103,6 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
     private GpuTexture depthCopyTexture;
     private GpuTextureView depthCopyView;
     private RenderPipeline depthCopyPipeline;
-    private GpuBuffer depthUniformBuffer;
     //?}
     @Override public boolean supportsHdr() {
         //? if >=26.2 {
@@ -112,6 +112,9 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
         return HdrExportState.isHdrModLoaded();
         //?}
     }
+    //? if <26.2 {
+    @Override public boolean supportsSLog3() { return false; }
+    //?}
     @Override public boolean supportsSceneLinearHdr() {
         //? if >=26.2 {
         return true;
@@ -121,19 +124,19 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
         //?}
     }
     @Override
-    public void captureDepth(RenderTarget target, int width, int height, float depthFar, long frameId) {
-        captureDepthInternal(null, target, width, height, depthFar, frameId);
+    public void captureDepth(RenderTarget target, int width, int height, ProjectionData projection, long frameId) {
+        captureDepthInternal(null, target, width, height, projection, frameId);
     }
 
     @Override
     public void captureDepthBeforeClear(Object clearEncoder, RenderTarget target, int width, int height,
-                                        float depthFar, long frameId) {
+                                        ProjectionData projection, long frameId) {
         captureDepthInternal(clearEncoder instanceof CommandEncoder encoder ? encoder : null,
-                target, width, height, depthFar, frameId);
+                target, width, height, projection, frameId);
     }
 
     private void captureDepthInternal(CommandEncoder clearEncoder, RenderTarget target,
-                                      int width, int height, float depthFar, long frameId) {
+                                      int width, int height, ProjectionData projection, long frameId) {
         if (target == null || !target.useDepth || depthReadbackFailed) {
             throw new IllegalStateException("Blaze3D depth target is unavailable for frame " + frameId);
         }
@@ -167,9 +170,9 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
             if (texture == null || textureView == null) {
                 throw new IllegalStateException("Missing 26.2 depth texture view");
             }
-            boolean reversed = !com.rethinkqaq.flashbackexportextras.exporting.IrisDepthCaptureState
+            boolean reversed = projection.reversed() && !com.rethinkqaq.flashbackexportextras.exporting.IrisDepthCaptureState
                     .isShaderPackPipelineActive();
-            captureDepth26_2(depthEncoder, texture, textureView, width, height, depthFar, frameId, index,
+            captureDepth26_2(depthEncoder, texture, textureView, width, height, projection, frameId, index,
                     reversed, reversed ? "Minecraft 26.2 reversed-Z depth"
                             : "Iris shaderpack main depth (standard-Z)");
             depthEncoder.submit();
@@ -179,9 +182,8 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
             if (texture == null) throw new IllegalStateException("Missing 26.1 depth texture");
             encoder.copyTextureToBuffer(texture, depthBuffers[index], 0L, () -> {}, 0);
             depthFrameIds[index] = frameId;
-            depthNear[index] = 0.05f;
-            depthFarValues[index] = depthFar;
-            depthEncodings[index] = DepthCaptureState.Encoding.STANDARD_NDC;
+            projections[index] = projection;
+            depthEncodings[index] = projection.reversed() ? DepthCaptureState.Encoding.REVERSED_NDC : DepthCaptureState.Encoding.STANDARD_NDC;
             depthSources[index] = "Minecraft 26.1 depth";
             depthFences[index] = encoder.createFence();
             //? if >=26.2 {
@@ -200,33 +202,24 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
 
     //? if >=26.2 {
     private void captureDepth26_2(CommandEncoder encoder, GpuTexture sourceTexture, GpuTextureView sourceView,
-                                    int captureWidth, int captureHeight, float depthFar,
+                                    int captureWidth, int captureHeight, ProjectionData projection,
                                     long frameId, int index, boolean reversed, String source) {
         if (sourceTexture == null || sourceView == null) {
             throw new IllegalStateException("Missing source depth texture");
         }
         ensureDepthTarget(captureWidth, captureHeight);
-        boolean linearize = FlashbackExportExtrasConfig.INSTANCE.depthLinearizeWorldSpace;
-        ByteBuffer parameters = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder());
-        parameters.putFloat(0.05f).putFloat(depthFar)
-                .putFloat(reversed ? 1.0f : 0.0f)
-                .putFloat(linearize ? 1.0f : 0.0f).flip();
-        encoder.writeToBuffer(depthUniformBuffer.slice(), parameters);
         try (RenderPass pass = encoder.createRenderPass(
                 () -> "Flashback Export Extras depth transform", depthCopyView,
                 java.util.Optional.empty())) {
             pass.setPipeline(depthCopyPipeline);
             pass.bindTexture("InDepth", sourceView,
                     RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
-            pass.setUniform("DepthParameters", depthUniformBuffer);
             pass.draw(3, 1, 0, 0);
         }
         encoder.copyTextureToBuffer(depthCopyTexture, depthBuffers[index], 0L, () -> {}, 0);
         depthFrameIds[index] = frameId;
-        depthNear[index] = 0.05f;
-        depthFarValues[index] = depthFar;
-        depthEncodings[index] = linearize
-                ? DepthCaptureState.Encoding.LINEAR_WORLD_METERS
+        projections[index] = projection;
+        depthEncodings[index] = reversed ? DepthCaptureState.Encoding.REVERSED_NDC
                 : DepthCaptureState.Encoding.STANDARD_NDC;
         depthSources[index] = source;
         depthFences[index] = encoder.createFence();
@@ -235,13 +228,7 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
 
     @Override
     public void captureHdr(RenderTarget target, int width, int height,
-                           float peakBrightness, long frameId) {
-        // Default to PQ (HDR10) for backwards compatibility
-        captureHdr(target, width, height, peakBrightness, frameId, 11);
-    }
-
-    public void captureHdr(RenderTarget target, int width, int height,
-                           float peakBrightness, long frameId, int transferFunction) {
+                           float paperWhite, float peakBrightness, long frameId, int transferFunction) {
         //? if >=26.2 {
         if (target == null || target.getColorTexture() == null || target.getColorTextureView() == null
                 || hdrReadbackFailed) return;
@@ -260,11 +247,9 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
                             + hdrReadbackFrameIds[index]);
                 }
             }
-            // std140 layout: float PeakBrightness (4 bytes) + int TransferFunction (4 bytes) = 8 bytes, padded to 16
+            // std140 layout: float PaperWhite, float PeakBrightness, int TransferFunction, padded to 16 bytes
             ByteBuffer parameters = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder());
-            parameters.putFloat(peakBrightness);
-            parameters.putInt(transferFunction);
-            parameters.putFloat(0.0f).putFloat(0.0f).flip(); // padding to 16 bytes
+            parameters.putFloat(paperWhite).putFloat(peakBrightness).putInt(transferFunction).putFloat(0.0f).flip();
 
             CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
             encoder.writeToBuffer(hdrUniformBuffer.slice(), parameters);
@@ -292,8 +277,7 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
         if (target == null || target.getColorTexture() == null || target.getColorTextureView() == null) return;
         try {
             if (hdrModBridge == null) hdrModBridge = new HdrMod26_1ExportBridge();
-            // Pass transfer function as int (11 = PQ, 12 = S-Log3); bridge handles enum conversion
-            hdrModBridge.captureHdr(target, width, height, peakBrightness, frameId, transferFunction);
+            hdrModBridge.captureHdr(target, width, height, paperWhite, peakBrightness, frameId, transferFunction);
         } catch (RuntimeException e) {
             HdrVideoCaptureState.fail(e);
             com.rethinkqaq.flashbackexportextras.FlashbackExportExtras.LOGGER.error(
@@ -489,9 +473,6 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
                 GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_COPY_SRC,
                 GpuFormat.R32_FLOAT, newWidth, newHeight, 1, 1);
         depthCopyView = RenderSystem.getDevice().createTextureView(depthCopyTexture);
-        depthUniformBuffer = RenderSystem.getDevice().createBuffer(
-                () -> "Flashback Export Extras depth parameters",
-                GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_UNIFORM, 16L);
         depthCopyPipeline = RenderPipeline.builder()
                 .withLocation(ResourceLocation.fromNamespaceAndPath(
                         "flashbackexportextras", "depth_copy_blaze"))
@@ -501,7 +482,6 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
                         "flashbackexportextras", "core/flashbackexportextras_depth_copy"))
                 .withBindGroupLayout(BindGroupLayout.builder()
                         .withSampler("InDepth")
-                        .withUniform("DepthParameters", UniformType.UNIFORM_BUFFER)
                         .build())
                 .withColorTargetState(new ColorTargetState(java.util.Optional.empty(),
                         GpuFormat.R32_FLOAT, ColorTargetState.WRITE_ALL))
@@ -511,10 +491,8 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
     }
 
     private void closeDepthTarget() {
-        if (depthUniformBuffer != null) depthUniformBuffer.close();
         if (depthCopyView != null) depthCopyView.close();
         if (depthCopyTexture != null) depthCopyTexture.close();
-        depthUniformBuffer = null;
         depthCopyView = null;
         depthCopyTexture = null;
         depthCopyPipeline = null;
@@ -646,8 +624,7 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
     }
 
     private void collectDepth() {
-        int index = (writeIndex + BUFFER_COUNT - 1) % BUFFER_COUNT;
-        collectDepth(index, 0L);
+        for (int i = 0; i < BUFFER_COUNT; i++) collectDepth(i, 0L);
     }
 
     private boolean collectDepth(int index, long timeoutNanos) {
@@ -675,7 +652,7 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
             copy.rewind();
             logDepthReadback(source, copy, index);
             DepthCaptureState.submit(new DepthCaptureState.DepthFrame(depthFrameIds[index], copy,
-                    depthNear[index], depthFarValues[index], depthEncodings[index], depthSources[index]));
+                    projections[index], depthEncodings[index], depthSources[index]));
         } finally {
             fence.close();
             depthFences[index] = null;
@@ -695,7 +672,7 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
                 copy.rewind();
                 logDepthReadback(source, copy, index);
                 DepthCaptureState.submit(new DepthCaptureState.DepthFrame(depthFrameIds[index], copy,
-                        depthNear[index], depthFarValues[index], depthEncodings[index], depthSources[index]));
+                        projections[index], depthEncodings[index], depthSources[index]));
         } finally {
             fence.close();
             depthFences[index] = null;
@@ -719,8 +696,7 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
             depthFences[i] = null;
             depthBuffers[i] = null;
             depthFrameIds[i] = -1L;
-            depthNear[i] = 0.05f;
-            depthFarValues[i] = 0.0f;
+            projections[i] = null;
             depthEncodings[i] = null;
             depthSources[i] = null;
         }
@@ -742,7 +718,9 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
     @Override
     public void flush() {
         for (int i = 0; i < BUFFER_COUNT; i++) {
-            if (depthFences[i] != null) collectDepth(i, 1_000_000_000L);
+            if (depthFences[i] != null && !collectDepth(i, 1_000_000_000L)) {
+                throw new IllegalStateException("Timed out flushing depth frame " + depthFrameIds[i]);
+            }
         }
         //? if >=26.2 {
         flushHdr();

@@ -19,24 +19,13 @@
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
-package com.rethinkqaq.flashbackexportextras.mixins;
+package com.rethinkqaq.flashbackexportextras.exporting;
 
-import com.rethinkqaq.flashbackexportextras.utils.Dummy;
-/*? if >=26.1 {*/
-/*import com.mojang.blaze3d.opengl.DirectStateAccess;
-import org.spongepowered.asm.mixin.gen.Invoker;
-*//*?}*/
-import org.spongepowered.asm.mixin.Mixin;
+import java.io.IOException;
 
-/*? if >=26.1 {*/
-/*@Mixin(DirectStateAccess.class)
-*//*?} else {*/
-@Mixin(Dummy.class)
-/*?}*/
-public interface DirectStateAccessInvoker {
-    /*? if >=26.1 {*/
-    /*@Invoker("bindFrameBufferTextures")
-    void flashbackexportextras$bindFrameBufferTextures(int framebuffer, int colorTexture,
-                                                int depthTexture, int mipLevel, int bindTarget);
-    *//*?}*/
+/** Open, write, finish and close are confined to one worker. */
+public interface FrameWriter<T> extends AutoCloseable {
+    void write(T frame) throws IOException;
+    default void finish() throws IOException {}
+    @Override void close();
 }

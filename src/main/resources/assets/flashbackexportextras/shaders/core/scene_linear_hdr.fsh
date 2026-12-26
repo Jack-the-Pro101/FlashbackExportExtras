@@ -18,5 +18,5 @@ vec3 srgbDecodeSafe(vec3 color) {
 
 void main() {
     vec4 color = texture(InSampler, texCoord);
-    fragColor = vec4(srgbDecodeSafe(color.rgb), 1.0);
+    fragColor = vec4(srgbDecodeSafe(color.rgb), color.a);
 }

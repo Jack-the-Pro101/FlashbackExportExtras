@@ -24,7 +24,7 @@ package com.rethinkqaq.flashbackexportextras.mixins;
 import com.rethinkqaq.flashbackexportextras.utils.Dummy;
 import me.fallenbreath.conditionalmixin.api.annotation.Condition;
 import me.fallenbreath.conditionalmixin.api.annotation.Restriction;
-//? if >=26.2 {
+//? if >=26.2 && <26.3 {
 /*
 import com.mojang.blaze3d.opengl.GlRenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
@@ -43,13 +43,13 @@ import org.spongepowered.asm.mixin.Mixin;
         @Condition("iris"),
         @Condition(value = "minecraft", versionPredicates = ">=26.2 <26.3")
 })
-//? if >=26.2 {
+//? if >=26.2 && <26.3 {
 /*@Mixin(targets = "com.mojang.blaze3d.opengl.GlDevice", priority = 2000, remap = false)
 */ //?} else {
 @Mixin(Dummy.class)
 //?}
 public abstract class MixinIrisGlDevicePipelineBypass {
-    //? if >=26.2 {
+    //? if >=26.2 && <26.3 {
     /*
     @Unique
     private boolean flashbackexportextras$restoreIrisBypass;

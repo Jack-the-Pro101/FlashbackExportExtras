@@ -56,7 +56,9 @@ public final class GpuExportBackendFactory {
     }
 
     private static GpuExportBackend create() {
-        /*? if >=26.1 {*/
+        /*? if renderpearl {*/
+        /*return new RenderPearlExportBackend();
+        *//*?} elif >=26.1 {*/
         /*return new Blaze3dExportBackend();
         *//*?} else {*/
         return new LegacyOpenGlExportBackend();

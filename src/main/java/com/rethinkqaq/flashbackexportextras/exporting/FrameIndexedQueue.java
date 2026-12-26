@@ -100,7 +100,7 @@ public final class FrameIndexedQueue<T> {
         throwIfFailed();
         if (!frames.isEmpty() || consumedFrameCount != expectedFrameCount) {
             long next = frames.isEmpty() ? -1L : frameId.applyAsLong(frames.peekFirst());
-            throw new IllegalStateException("Incomplete " + label + " readback: captured="
+            throw new ExportFailedException("Incomplete " + label + " readback: captured="
                     + expectedFrameCount + ", consumed=" + consumedFrameCount
                     + ", nextQueued=" + next);
         }
@@ -111,7 +111,7 @@ public final class FrameIndexedQueue<T> {
     }
 
     public synchronized void throwIfFailed() {
-        if (failure != null) throw new IllegalStateException(label + " GPU readback failed", failure);
+        if (failure != null) throw new ExportFailedException(label + " GPU readback failed", failure);
     }
 
     public synchronized void reset() {
