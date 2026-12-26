@@ -60,6 +60,35 @@ public final class FlashbackExportBridge {
     private static final ArrayList<Pending> pending = new ArrayList<>();
     private static final AtomicBoolean choosing = new AtomicBoolean();
 
+    /** Flashback still reads the container after the EXR options replace its video controls. */
+    public static void ensureExrContainer(FlashbackConfigV1.SubcategoryInternalExport config) {
+        if (config.container == null) config.container = VideoContainer.PNG_SEQUENCE;
+    }
+
+    //? if >=26.1 {
+    /*private static final java.util.ArrayDeque<com.moulberry.flashback.exporting.SaveableFramebufferQueue> deferredDownloads = new java.util.ArrayDeque<>();
+
+    public static void deferDownloads(com.moulberry.flashback.exporting.SaveableFramebufferQueue queue) {
+        deferredDownloads.addLast(queue);
+    }
+
+    public static void collectDeferredDownloads() {
+        int count = deferredDownloads.size();
+        for (int i = 0; i < count; i++) {
+            var queue = deferredDownloads.removeFirst();
+            try {
+                com.moulberry.flashback.exporting.ImageFrame frame;
+                while ((frame = queue.finishDownload()) != null) frame.close();
+                if (queue.isEmpty()) queue.close();
+                else deferredDownloads.addLast(queue);
+            } catch (RuntimeException error) {
+                deferredDownloads.addLast(queue);
+                FlashbackExportExtras.LOGGER.error("Deferred color readback cleanup failed", error);
+            }
+        }
+    }
+    *///?}
+
     private static synchronized ExportSettings register(ExportSettings settings, ExportRequest.Options options) {
         pending.removeIf(entry -> entry.key.get() == null);
         Path output = settings.output();
@@ -70,12 +99,12 @@ public final class FlashbackExportBridge {
         return settings;
     }
 
-    public static synchronized ExportSession take(ExportSettings settings) {
+    public static synchronized ExportSession take(ExportSettings settings) throws java.io.IOException {
         for (var it = pending.iterator(); it.hasNext();) {
             Pending item = it.next();
             ExportSettings key = item.key.get();
             if (key == null || key == settings) it.remove();
-            if (key == settings) return new ExportSession(item.request);
+            if (key == settings) return new ExportSession(item.request.reserveExrDirectory());
         }
         return null;
     }
@@ -100,7 +129,9 @@ public final class FlashbackExportBridge {
                     prefs.depthLinearizeWorldSpace, prefs.getExrColorEncoding(),
                     prefs.exrTransparentBackground && EditorStateManager.getCurrent() != null
                             && !EditorStateManager.getCurrent().replayVisuals.renderSky, prefs.getHdrPeakBrightness(),
-                    prefs.getHdrPaperWhite(), prefs.getVideoBitDepth(), prefs.resolveHdrRates(), prefs.getHdrQualityPreset(), prefs.exportCameraPath, prefs.getCameraExportFormat(), prefs.cameraPathRelativeOrigin)
+                    prefs.getHdrPaperWhite(), prefs.getVideoBitDepth(), prefs.resolveHdrRates(),
+                    prefs.getHdrQualityPreset(), prefs.exportCameraPath, prefs.getCameraExportFormat(),
+                    prefs.cameraPathRelativeOrigin, prefs.exrMaxThreads)
                     .forRuntime(HdrExportState.isAvailable());
             var future = options.mode() == ExportMode.EXR ? exr(job, config, ticks, options) : upstream.get();
             return future.thenApply(settings -> settings == null ? null : register(settings, options));
@@ -131,8 +162,7 @@ public final class FlashbackExportBridge {
         }
     }
 
-    // Flashback 0.50 registers a pending SDL dialog before filtering its path.
-    // Resolve a usable directory before calling it, without changing saved preferences.
+    // Resolve a usable directory before opening the dialog, without changing saved preferences.
     public static String initialDirectory(String configured) {
         return initialDirectory(configured, Minecraft.getInstance().gameDirectory.toPath(), System.getProperty("user.home"));
     }
@@ -174,10 +204,7 @@ public final class FlashbackExportBridge {
         if (panorama(config)) return CompletableFuture.completedFuture(null);
         *///?}
         // PNG_SEQUENCE only specifies directory semantics to ExportJob. No video codec is involved.
-        String directory = input.defaultExportPath;
-        //? if sdl {
-        /*directory = initialDirectory(directory);
-        *///?}
+        String directory = initialDirectory(input.defaultExportPath);
         return AsyncFileDialogs.openFolderDialog(directory).thenApply(folder -> {
             if (folder == null || folder.isBlank()) return null;
             return new ExportSettings(job, state, position, yaw, pitch, width, height, first, last,

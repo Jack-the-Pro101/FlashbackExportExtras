@@ -627,6 +627,20 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
         for (int i = 0; i < BUFFER_COUNT; i++) collectDepth(i, 0L);
     }
 
+    private void submitDepth(int index, ByteBuffer data) {
+        var copy = DepthCaptureState.acquireBuffer();
+        try {
+            var source = data.asFloatBuffer();
+            copy.put(source).rewind();
+            logDepthReadback(source, copy, index);
+            DepthCaptureState.submit(new DepthCaptureState.DepthFrame(depthFrameIds[index], copy,
+                    projections[index], depthEncodings[index], depthSources[index]));
+            copy = null;
+        } finally {
+            if (copy != null) DepthCaptureState.releaseBuffer(copy);
+        }
+    }
+
     private boolean collectDepth(int index, long timeoutNanos) {
         GpuFence fence = depthFences[index];
         if (fence == null) return true;
@@ -646,13 +660,7 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
             // float sample (1.0f becomes 4.6006E-41).
             data.order(ByteOrder.LITTLE_ENDIAN);
             data.rewind();
-            var copy = DepthCaptureState.acquireBuffer();
-            java.nio.FloatBuffer source = data.asFloatBuffer();
-            copy.put(source);
-            copy.rewind();
-            logDepthReadback(source, copy, index);
-            DepthCaptureState.submit(new DepthCaptureState.DepthFrame(depthFrameIds[index], copy,
-                    projections[index], depthEncodings[index], depthSources[index]));
+            submitDepth(index, data);
         } finally {
             fence.close();
             depthFences[index] = null;
@@ -666,13 +674,7 @@ public final class Blaze3dExportBackend implements GpuExportBackend {
                 .mapBuffer(depthBuffers[index], true, false)) {
                 ByteBuffer data = mapped.data().duplicate().order(ByteOrder.LITTLE_ENDIAN);
                 data.rewind();
-                var copy = DepthCaptureState.acquireBuffer();
-                java.nio.FloatBuffer source = data.asFloatBuffer();
-                copy.put(source);
-                copy.rewind();
-                logDepthReadback(source, copy, index);
-                DepthCaptureState.submit(new DepthCaptureState.DepthFrame(depthFrameIds[index], copy,
-                        projections[index], depthEncodings[index], depthSources[index]));
+                submitDepth(index, data);
         } finally {
             fence.close();
             depthFences[index] = null;

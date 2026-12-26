@@ -38,11 +38,40 @@ import static com.rethinkqaq.flashbackexportextras.exporting.DepthCaptureState.E
 class ExportPipelineTest {
     @TempDir Path dir;
 
+    @Test void exrJobsAtomicallyReserveDistinctSequenceDirectories() throws Exception {
+        var options = new ExportRequest.Options(ExportMode.EXR, "home", ExrCompression.ZIP,
+                true, ExrColorEncoding.SDR, false, 1000, 203, 10, java.util.Map.of(), "medium", false, CameraPathExporter.Format.GLB, false);
+        var request = new ExportRequest(dir.resolve("home"), 1, 1, 24, 0, 1, options);
+        var first = request.reserveExrDirectory();
+        Files.writeString(first.output().resolve("0000.exr"), "first");
+        Files.writeString(first.output().resolve("0001.exr"), "tail");
+        var second = request.reserveExrDirectory();
+        Files.writeString(second.output().resolve("0000.exr"), "second");
+        assertEquals("home_2", second.output().getFileName().toString());
+        assertEquals("first", Files.readString(first.output().resolve("0000.exr")));
+        assertEquals("tail", Files.readString(first.output().resolve("0001.exr")));
+        assertFalse(Files.exists(second.output().resolve("0001.exr")));
+        Files.createFile(dir.resolve("home_3"));
+        // The chosen folder can disappear while the job waits. The job wraps this in an ExportFailedException.
+        var gone = new ExportRequest(dir.resolve("gone").resolve("home"), 1, 1, 24, 0, 1, options);
+        assertThrows(IOException.class, gone::reserveExrDirectory);
+        try (var executor = Executors.newFixedThreadPool(4)) {
+            var jobs = new ArrayList<Future<ExportRequest>>();
+            for (int i = 0; i < 4; i++) jobs.add(executor.submit(request::reserveExrDirectory));
+            var unique = new HashSet<Path>();
+            for (var job : jobs) assertTrue(unique.add(job.get().output()));
+            assertEquals(4, unique.size());
+        }
+        assertEquals("home_2.glb", CameraPathExporter.sibling(second.output(), true,
+                CameraPathExporter.Format.GLB).getFileName().toString());
+    }
+
     @Test void unavailableHdrFallsBackPerJobWithoutLosingPreferences() {
         for (var mode : List.of(ExportMode.EXR, ExportMode.HDR10, ExportMode.S_LOG3)) {
             var saved = new ExportRequest.Options(mode, "shot", ExrCompression.ZIP, true, ExrColorEncoding.ACES_CCT,
-                    true, 1000, 203, 10, java.util.Map.of(), "medium", true, CameraPathExporter.Format.GLB, true);
+                    true, 1000, 203, 10, java.util.Map.of(), "medium", true, CameraPathExporter.Format.GLB, true, 3);
             var request = saved.forRuntime(false);
+            assertEquals(3, request.exrMaxThreads());
             assertEquals(mode == ExportMode.EXR ? ExportMode.EXR : ExportMode.VIDEO, request.mode());
             assertFalse(request.sceneLinear());
             assertTrue(request.transparent());
@@ -94,6 +123,10 @@ class ExportPipelineTest {
         assertEquals(2, new FrameBufferPool(3840,2160,12).capacity());
         assertEquals(1, new FrameBufferPool(7680,4320,12).capacity());
         var buf = hd.acquire();
+        var other = new FrameBufferPool(1920,1080,8);
+        other.release(buf);
+        assertNotSame(buf, other.acquire());
+        assertEquals(1, hd.borrowedCount());
         hd.release(buf);
         hd.release(buf);
         assertSame(buf, hd.acquire());
@@ -186,6 +219,8 @@ class ExportPipelineTest {
         jobs.get(2).drain();
         jobs.get(2).complete();
         assertTrue(jobs.get(0).cancelled());
+        jobs.get(0).failShutdown();
+        assertEquals(ExportSession.State.FAILED, jobs.get(0).state());
         assertEquals(ExportSession.State.FAILED, jobs.get(1).state());
         assertEquals(ExportSession.State.COMPLETED, jobs.get(2).state());
     }

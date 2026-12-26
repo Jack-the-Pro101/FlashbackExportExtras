@@ -62,6 +62,50 @@ class ExrRoundTripTest {
         }
     }
 
+    @Test void parallelFramesMatchSequentialOutputForEveryChannel() throws Exception {
+        for (var compression : ExrCompression.values()) {
+            int code = switch (compression) {
+                case NONE -> TINYEXR_COMPRESSIONTYPE_NONE;
+                case ZIP -> TINYEXR_COMPRESSIONTYPE_ZIP;
+                case ZIPS -> TINYEXR_COMPRESSIONTYPE_ZIPS;
+            };
+            for (var encoding : ExrColorEncoding.values()) {
+                boolean hdr = encoding != ExrColorEncoding.SDR;
+                var pool = new FrameBufferPool(3, 2, hdr ? 12 : 8);
+                var factory = (ParallelExrWriter.Factory) () -> new MultiLayerExrWriter(
+                        directory, 3, 2, true, encoding, true, compression);
+                float[][][] expected = new float[12][][];
+                for (int workers : new int[]{1, 2}) {
+                    try (var output = new ParallelExrWriter(workers, 4, factory, () -> {}, () -> false, 5_000_000_000L)) {
+                        for (int n = 0; n < expected.length; n++) {
+                            long start = System.nanoTime();
+                            while (n - output.written() >= 4) output.waitStep(start);
+                            ExportFrame.Color color;
+                            if (hdr) {
+                                var bytes = MemoryUtil.memAlloc(48).order(ByteOrder.LITTLE_ENDIAN);
+                                for (int i = 0; i < 24; i++) bytes.putShort(Float.floatToFloat16((n + i) / 8f));
+                                color = new ExportFrame.Color(null, bytes.flip());
+                            } else {
+                                color = new ExportFrame.Color(new int[]{n | 0xff000000,0x80000080,0,1,2,3}, null);
+                            }
+                            var frame = frame(n, pool, color);
+                            frame.depth().data.put(0, n / 16f);
+                            output.submit(frame);
+                        }
+                        output.finish();
+                        assertEquals(expected.length, output.written());
+                        assertEquals(0, pool.borrowedCount());
+                    }
+                    for (int n = 0; n < expected.length; n++) {
+                        var channels = read("%04d.exr".formatted(n), code);
+                        if (workers == 1) expected[n] = channels;
+                        else for (int i = 0; i < 5; i++) assertArrayEquals(expected[n][i], channels[i]);
+                    }
+                }
+            }
+        }
+    }
+
     @Test void hdrIsNotDecodedTwice() throws Exception {
         var bytes = MemoryUtil.memAlloc(48).order(ByteOrder.LITTLE_ENDIAN);
         for (int i = 0; i < 6; i++) {

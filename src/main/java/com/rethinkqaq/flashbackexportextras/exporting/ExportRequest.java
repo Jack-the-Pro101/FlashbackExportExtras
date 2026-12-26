@@ -23,6 +23,9 @@ package com.rethinkqaq.flashbackexportextras.exporting;
 
 import com.rethinkqaq.flashbackexportextras.FlashbackExportExtrasConfig.*;
 import java.nio.file.Path;
+import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
 import java.util.Map;
 
 /** No references to mutable UI state or replay objects. */
@@ -32,7 +35,20 @@ public record ExportRequest(Path output, int width, int height, double fps, int 
                           boolean linearDepth, ExrColorEncoding color, boolean transparent,
                           int peakNits, int paperWhiteNits, int bits,
                           Map<HdrEncoding.Family, RateControl> rates, String preset, boolean camera,
-                          CameraPathExporter.Format format, boolean relative) {
+                          CameraPathExporter.Format format, boolean relative, int exrMaxThreads) {
+        public Options {
+            exrMaxThreads = Math.clamp(exrMaxThreads, 0, 8);
+        }
+
+        public Options(ExportMode mode, String name, ExrCompression compression,
+                       boolean linearDepth, ExrColorEncoding color, boolean transparent,
+                       int peakNits, int paperWhiteNits, int bits,
+                       Map<HdrEncoding.Family, RateControl> rates, String preset, boolean camera,
+                       CameraPathExporter.Format format, boolean relative) {
+            this(mode, name, compression, linearDepth, color, transparent, peakNits, paperWhiteNits, bits,
+                    rates, preset, camera, format, relative, 0);
+        }
+
         /** Every HDR EXR encoding starts from the scene-linear capture. */
         public boolean sceneLinear() { return color != ExrColorEncoding.SDR; }
 
@@ -41,7 +57,7 @@ public record ExportRequest(Path output, int width, int height, double fps, int 
             if (hdrAvailable || (!mode.isHdrVideo() && !sceneLinear())) return this;
             return new Options(mode.isHdrVideo() ? ExportMode.VIDEO : mode, name, compression, linearDepth,
                     ExrColorEncoding.SDR, transparent, peakNits, paperWhiteNits, bits, rates, preset, camera,
-                    format, relative);
+                    format, relative, exrMaxThreads);
         }
     }
 
@@ -49,5 +65,22 @@ public record ExportRequest(Path output, int width, int height, double fps, int 
         if (width <= 0 || height <= 0 || !Double.isFinite(fps) || fps <= 0 || end < start)
             throw new IllegalArgumentException("Invalid export dimensions or time range");
         output = output.toAbsolutePath().normalize();
+    }
+
+    /** Reserve the sequence directory when the queued job actually starts. */
+    public ExportRequest reserveExrDirectory() throws IOException {
+        if (options.mode() != ExportMode.EXR) return this;
+        Path parent = output.getParent();
+        String base = output.getFileName().toString();
+        for (long index = 1; index > 0; index++) {
+            Path candidate = index == 1 ? output : parent.resolve(base + "_" + index);
+            try {
+                Files.createDirectory(candidate);
+                return new ExportRequest(candidate, width, height, fps, start, end, options);
+            } catch (FileAlreadyExistsException ignored) {
+                // Another export or an existing file owns this name.
+            }
+        }
+        throw new IOException("No available EXR output name for " + output);
     }
 }

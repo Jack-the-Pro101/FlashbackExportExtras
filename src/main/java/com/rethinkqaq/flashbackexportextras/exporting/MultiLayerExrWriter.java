@@ -51,7 +51,7 @@ import java.util.List;
  * Perf: All native buffers and EXR structs are pre-allocated once and reused
  * across frames to eliminate per-frame allocation overhead (~40MB/frame).
  */
-public class MultiLayerExrWriter implements FrameWriter<ExportFrame> {
+public class MultiLayerExrWriter implements FrameWriter<ExportFrame>, ParallelExrWriter.Encoder {
 
     private static final int NUM_CHANNELS = 5;
     private static final float INV_255 = 1.0f / 255.0f;
@@ -87,7 +87,7 @@ public class MultiLayerExrWriter implements FrameWriter<ExportFrame> {
     private PointerBuffer imagePtrs;
     private final List<ByteBuffer> nameBufs = new ArrayList<>(NUM_CHANNELS);
     private EXRAttribute.Buffer customAttributes;
-    private final List<ByteBuffer> customAttributeBuffers = new ArrayList<>();
+    private final List<ByteBuffer> customAttributeBuffers = new ArrayList<>(3);
 
     public MultiLayerExrWriter(Path outputDir, int width, int height, boolean linearizeDepth,
                                ExrColorEncoding encoding, boolean transparent, ExrCompression compression) throws IOException {
@@ -179,13 +179,22 @@ public class MultiLayerExrWriter implements FrameWriter<ExportFrame> {
      * Fills pre-allocated buffers with new data, then calls tinyexr.
      */
     @Override public void write(ExportFrame frame) throws IOException {
-        if (frame.width() != width || frame.height() != height || frame.id() != frameCount)
+        try (var pending = encode(frame)) {
+            pending.publish();
+        }
+    }
+
+    @Override public Pending encode(ExportFrame frame) throws IOException {
+        if (closed) throw new IllegalStateException("EXR encoder closed");
+        if (frame.width() != width || frame.height() != height || frame.id() < 0
+                || frame.depth().frameId != frame.id())
             throw new IOException("Unexpected EXR dimensions or frame number " + frame.id());
         if (encoding == ExrColorEncoding.SDR) fillSdrColor(frame.color().pixels);
         else fillHdrColor(frame.color().linear);
         fillDepth(frame.depth());
-        writeExr(frameCount);
+        Pending pending = writeExr(frame.id());
         frameCount++;
+        return pending;
     }
 
     private void fillSdrColor(int[] pixelArray) {
@@ -256,9 +265,7 @@ public class MultiLayerExrWriter implements FrameWriter<ExportFrame> {
      * Writes the current buffer contents to an EXR file.
      * Reconfigures header/image each call (Init zeros fields; we re-apply).
      */
-    private void writeExr(int frameNumber) throws IOException {
-        Path filePath = outputDir.resolve(String.format(java.util.Locale.ROOT, "%04d.exr", frameNumber));
-
+    private Pending writeExr(long frameNumber) throws IOException {
         // Reset header/image to zero (InitEXR does memset), then re-apply config
         TinyEXR.InitEXRHeader(header);
         TinyEXR.InitEXRImage(image);
@@ -279,7 +286,7 @@ public class MultiLayerExrWriter implements FrameWriter<ExportFrame> {
         imagePtrs.rewind();
         image.images(imagePtrs);
 
-        Path temporary = Files.createTempFile(outputDir, ".frame-", ".tmp");
+        Path temporary = Files.createTempFile(outputDir, ".frame-" + frameNumber + "-", ".tmp");
         try (var stack = MemoryStack.stackPush()) {
             ByteBuffer pathBuf = stack.UTF8(temporary.toAbsolutePath().toString());
             PointerBuffer err = stack.callocPointer(1);
@@ -288,22 +295,36 @@ public class MultiLayerExrWriter implements FrameWriter<ExportFrame> {
             long tinyExrNanos = System.nanoTime() - tinyExrStarted;
             if (result != 0) {
                 long errAddr = err.get(0);
-                String error = errAddr != 0 ? MemoryUtil.memUTF8(errAddr) : "unknown error";
-                if (errAddr != 0) TinyEXR.nFreeEXRErrorMessage(errAddr);
-                throw new IOException("tinyexr SaveEXRImageToFile failed: " + error + " (code " + result + ")");
+                try {
+                    String error = errAddr != 0 ? MemoryUtil.memUTF8(errAddr) : "unknown error";
+                    throw new IOException("TinyEXR failed for frame " + frameNumber + ": " + error + " (code " + result + ")");
+                } finally {
+                    if (errAddr != 0) TinyEXR.nFreeEXRErrorMessage(errAddr);
+                }
             }
+            if (ExportPerformanceTrace.sample(frameNumber))
+                ExportPerformanceTrace.tinyExr(frameNumber, tinyExrNanos, Files.size(temporary),
+                        compressionType, temporary.toString());
+            return new Pending(frameNumber, temporary);
+        } catch (IOException | RuntimeException | Error failure) {
+            try { Files.deleteIfExists(temporary); }
+            catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
+    }
+
+    record Pending(long id, Path temporary) implements AutoCloseable {
+        void publish() throws IOException {
+            var filePath = temporary.resolveSibling(String.format(java.util.Locale.ROOT, "%04d.exr", id));
             try {
                 Files.move(temporary, filePath, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
                         java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
                 Files.move(temporary, filePath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
-            long fileSize = Files.exists(filePath) ? Files.size(filePath) : -1L;
-            ExportPerformanceTrace.tinyExr(frameNumber, tinyExrNanos, fileSize,
-                    compressionType, filePath.toString());
-        } finally {
-            Files.deleteIfExists(temporary);
         }
+
+        @Override public void close() throws IOException { Files.deleteIfExists(temporary); }
     }
 
     public int getFrameCount() { return frameCount; }

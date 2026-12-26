@@ -107,6 +107,7 @@ public class MixinStartExportWindow {
         }
 
         if (FlashbackExportExtrasConfig.INSTANCE.getExportMode() == ExportMode.EXR) {
+            FlashbackExportBridge.ensureExrContainer(config.internalExport);
             if (FlashbackExportBridge.panorama(config)) {
                 ImGui.textWrapped(I18n.get("flashbackexportextras.exr_panorama"));
             }

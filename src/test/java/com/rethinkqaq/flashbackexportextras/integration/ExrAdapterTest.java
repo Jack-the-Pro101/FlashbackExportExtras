@@ -35,6 +35,16 @@ import static org.junit.jupiter.api.Assertions.*;
 class ExrAdapterTest {
     @TempDir Path dir;
 
+    @Test void exrContainerInitializationPreservesExistingVideoChoice() {
+        var config = new com.moulberry.flashback.configuration.FlashbackConfigV1.SubcategoryInternalExport();
+        config.container = null;
+        FlashbackExportBridge.ensureExrContainer(config);
+        assertEquals(com.moulberry.flashback.combo_options.VideoContainer.PNG_SEQUENCE, config.container);
+        config.container = com.moulberry.flashback.combo_options.VideoContainer.MP4;
+        FlashbackExportBridge.ensureExrContainer(config);
+        assertEquals(com.moulberry.flashback.combo_options.VideoContainer.MP4, config.container);
+    }
+
     @Test void exportDialogResolvesInitialDirectoryBeforeOpening() throws Exception {
         Path game = Files.createDirectory(dir.resolve("game"));
         Path home = Files.createDirectory(dir.resolve("home"));
@@ -116,7 +126,8 @@ class ExrAdapterTest {
         var callbacks = new ArrayList<Consumer<Object>>();
         try (var writer = new ExrVideoWriter(session, ExrColorEncoding.SDR, () -> {})) {
             DepthCaptureState.begin(writer.pool());
-            for (int i = 0; i < 4; i++) {
+            int capacity = writer.pool().capacity();
+            for (int i = 0; i < capacity; i++) {
                 long id = DepthCaptureState.reserveExportFrameId();
                 DepthCaptureState.markCaptureSubmitted(id);
                 writer.capture(id, callbacks::add, new ExportFrame.Camera(i, 0, 0, 0, 0, 70));
@@ -132,18 +143,18 @@ class ExrAdapterTest {
                         com.moulberry.flashback.exporting.ImageFrame.Format.RGBA_U8, true);
                 callbacks.get(index).accept(image);
                 writer.encode(image);
-            }, 4, 5_000_000_000L);
+            }, capacity, 5_000_000_000L);
 
             assertTrue(polls.get() >= 3, "backpressure should poll completed colors");
 
-            for (int index = 1; index < 4; index++) {
+            for (int index = 1; index < capacity; index++) {
                 var image = new com.moulberry.flashback.exporting.ImageFrame(3, 2,
                         com.moulberry.flashback.exporting.ImageFrame.Format.RGBA_U8, true);
                 callbacks.get(index).accept(image);
                 writer.encode(image);
             }
             writer.finish(ignored -> {});
-            assertEquals(4, writerOutputCount(dir));
+            assertEquals(capacity, writerOutputCount(dir));
         } finally {
             DepthCaptureState.reset();
         }

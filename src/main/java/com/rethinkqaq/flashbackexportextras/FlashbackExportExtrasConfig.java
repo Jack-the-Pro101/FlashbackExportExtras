@@ -72,6 +72,9 @@ public class FlashbackExportExtrasConfig {
     /** Lossless EXR compression preset selected by the user. */
     public ExrCompression exrCompression = ExrCompression.ZIP;
 
+    /** Optional ceiling for EXR workers. Zero selects the automatic limit. */
+    public int exrMaxThreads = 0;
+
     /** Optional single-level subdirectory name for the EXR sequence. */
     public String exrOutputName = "";
 
@@ -254,6 +257,7 @@ public class FlashbackExportExtrasConfig {
                 INSTANCE = new FlashbackExportExtrasConfig();
             }
         }
+        INSTANCE.exrMaxThreads = Math.clamp(INSTANCE.exrMaxThreads, 0, 8);
         save();
     }
 

@@ -118,10 +118,13 @@ public final class RenderPearlSmoke implements ClientModInitializer {
         boolean iris = net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("iris");
         // A surface five blocks away was previously reconstructed as ~0.0505 with Iris.
         float fiveBlocks = (near / 5f - near / far) / (1 - near / far);
-        DepthCaptureState.begin(new FrameBufferPool(8, 4, 8));
+        // This probe deliberately retains every readback until the final flush.
+        int samples = 7;
+        var pool = new FrameBufferPool(8, 4, 8, samples);
+        DepthCaptureState.begin(pool);
         try {
             // Wrap all staging slots. A copy recorded after the clear would return zero.
-            for (int i = 0; i < 7; i++) {
+            for (int i = 0; i < samples; i++) {
                 long id = DepthCaptureState.reserveExportFrameId();
                 var encoder = RenderSystem.getDevice().createCommandEncoder();
                 encoder.clearColorAndDepthTextures(target.getColorTexture(), new Vector4f(1, 1, 1, 0.5f),
@@ -137,7 +140,8 @@ public final class RenderPearlSmoke implements ClientModInitializer {
                 backend.endFrame();
             }
             backend.flush();
-            for (int i = 0; i < 7; i++) {
+            if (pool.borrowedCount() != samples) throw new AssertionError("Missing depth readback buffers");
+            for (int i = 0; i < samples; i++) {
                 var frame = DepthCaptureState.poll(i);
                 if (frame == null || frame.encoding != DepthCaptureState.Encoding.REVERSED_NDC)
                     throw new AssertionError("Missing or mislabelled frame " + i);
@@ -156,7 +160,8 @@ public final class RenderPearlSmoke implements ClientModInitializer {
                 }
                 DepthCaptureState.releaseBuffer(frame.data);
             }
-            DepthCaptureState.verifyComplete(7);
+            DepthCaptureState.verifyComplete(samples);
+            if (pool.borrowedCount() != 0) throw new AssertionError("Unreleased depth buffers");
             System.out.println("FEE_SMOKE five-block depth passed, simulated Iris pipeline=" + iris);
             //? if hdr {
             backend.captureSceneLinearHdr(target, 8, 4, 0);

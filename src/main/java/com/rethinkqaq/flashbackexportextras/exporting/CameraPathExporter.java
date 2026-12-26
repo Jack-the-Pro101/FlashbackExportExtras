@@ -454,11 +454,32 @@ public class CameraPathExporter {
         createOutputDirectory(outputPath);
 
         StringBuilder out = new StringBuilder(2048 + frameCount * 220);
-        out.append("-- Flashback Export Extras camera path importer\n")
-                .append("-- Coordinate system: right-handed Y-up, matching the GLB and USDA exports.\n")
-                .append("local fusion = bmd.scriptapp(\"Fusion\")\n")
-                .append("local comp = fusion and fusion.CurrentComp\n")
-                .append("if comp == nil then error(\"Open a Fusion composition before running this script.\") end\n")
+        out.append("""
+                -- Flashback Export Extras camera path importer
+                -- Coordinate system: right-handed Y-up, matching the GLB and USDA exports.
+                local function tryLookup(lookup)
+                    local ok, value = pcall(lookup)
+                    if ok then return value end
+                end
+
+                local function currentComp(host)
+                    if not host then return nil end
+                    return tryLookup(function() return host:GetCurrentComp() end)
+                        or tryLookup(function() return host.CurrentComp end)
+                end
+
+                -- Resolve can provide a composition even when external scripting is unavailable.
+                local comp = comp or currentComp(fu) or currentComp(fusion)
+                if not comp and Fusion then
+                    comp = currentComp(tryLookup(Fusion))
+                end
+                if not comp and bmd then
+                    comp = currentComp(tryLookup(function() return bmd.scriptapp("Fusion") end))
+                end
+                if not comp then
+                    error("Cannot access the active composition. In Resolve, open the target clip on the Fusion page and run this script from Workspace > Console (Lua).")
+                end
+                """)
                 .append("local exportFps = ").append(number(framerate)).append("\n")
                 .append("local attrs = comp:GetAttrs()\n")
                 .append("local startFrame = attrs.COMPN_GlobalStart or 0\n")
