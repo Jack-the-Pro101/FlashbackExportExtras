@@ -221,6 +221,16 @@ public final class FlashbackExportBridge {
         });
     }
 
+    /**
+     * Vulkan only reports a finished color copy after two more submissions. Flashback submits once per frame, so
+     * a loop that waits for the newest frame has to submit too. Otherwise it waits forever.
+     */
+    public static void submitGpu() {
+        //? if >=26.2 {
+        /*com.mojang.blaze3d.systems.RenderSystem.getDevice().createCommandEncoder().submit();
+        *///?}
+    }
+
     /** Keep the cancel key and pending readbacks responsive under disk backpressure. */
     public static Runnable waitPump(ExportSession session) {
         return new Runnable() {

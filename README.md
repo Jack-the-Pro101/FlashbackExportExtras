@@ -92,6 +92,7 @@ Besides its added features, this fork changes some behavior of [RethinkQAQ's ori
 - **HDR status**: HDR Mod's on/off setting is read live. The original reads it once at startup.
 - **HDR10 on Minecraft 1.21.x**: negative colors are clamped, because they could produce corrupt pixels.
 - **Export errors**: a failed EXR, HDR or camera path export shows a message instead of crashing the game.
+- **Last EXR frame on Vulkan**: on Minecraft 26.2 and 26.3, version 1.2.2 of the original waits two minutes for the last frame and then fails. This is fixed here.
 - **Export window**: **Start Export** and **Add to Queue** stay visible while the options scroll.
 
 ## Flashback dependency

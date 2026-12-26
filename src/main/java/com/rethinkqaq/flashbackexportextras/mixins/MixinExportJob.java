@@ -253,13 +253,16 @@ public class MixinExportJob {
             remap = false)
     private SaveableFramebuffer flashbackexportextras$reserveDepthFrame(
             SaveableFramebufferQueue downloader, Operation<SaveableFramebuffer> original) {
-        if (isExrMode) feeExr.beforeCapture(() -> submitDownloadedFrames(feeExr, downloader,
-                //? if >=26.1 {
-                /*false
-                *///?} else {
-                true
-                //?}
-        ));
+        if (isExrMode) feeExr.beforeCapture(() -> {
+            FlashbackExportBridge.submitGpu();
+            submitDownloadedFrames(feeExr, downloader,
+                    //? if >=26.1 {
+                    /*false
+                    *///?} else {
+                    true
+                    //?}
+            );
+        });
         SaveableFramebuffer framebuffer = original.call(downloader);
         feeFramePending = cameraExporter != null;
         if (isExrMode) {
@@ -375,7 +378,10 @@ public class MixinExportJob {
             return;
         }
         com.rethinkqaq.flashbackexportextras.integration.ReadbackDrain.run(queue::isEmpty, queue::pendingCount,
-                feeSession::cancelled, () -> original.call(job, writer, queue, false),
+                feeSession::cancelled, () -> {
+                    FlashbackExportBridge.submitGpu();
+                    original.call(job, writer, queue, false);
+                },
                 FlashbackExportBridge.waitPump(feeSession),
                 () -> java.util.concurrent.locks.LockSupport.parkNanos(5_000_000L),
                 System::nanoTime, java.util.concurrent.TimeUnit.SECONDS.toNanos(120));

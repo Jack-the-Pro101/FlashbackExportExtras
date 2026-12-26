@@ -162,6 +162,19 @@ public final class RenderPearlSmoke implements ClientModInitializer {
             }
             DepthCaptureState.verifyComplete(samples);
             if (pool.borrowedCount() != 0) throw new AssertionError("Unreleased depth buffers");
+            // The last frame of an export: Flashback submits once after starting its download.
+            var downloads = new com.moulberry.flashback.exporting.SaveableFramebufferQueue(8, 4);
+            downloads.startDownload(target, downloads.take(), false);
+            RenderSystem.getDevice().createCommandEncoder().submit();
+            com.rethinkqaq.flashbackexportextras.integration.ReadbackDrain.run(downloads::isEmpty, downloads::pendingCount,
+                    () -> false, () -> {
+                        FlashbackExportBridge.submitGpu();
+                        RenderSystem.executePendingTasks();
+                        try (var image = downloads.finishDownload()) { }
+                    }, () -> {}, () -> java.util.concurrent.locks.LockSupport.parkNanos(5_000_000L),
+                    System::nanoTime, 5_000_000_000L);
+            downloads.close();
+            System.out.println("FEE_SMOKE final color readback passed");
             System.out.println("FEE_SMOKE five-block depth passed, simulated Iris pipeline=" + iris);
             //? if hdr {
             backend.captureSceneLinearHdr(target, 8, 4, 0);
